@@ -14,79 +14,169 @@ import (
 	"cobackup/daemon/internal/store"
 )
 
-// Scheduler checks configured recurring backup schedules every 30 seconds and enforces
-// CE unlock, Wi-Fi, SSID, charging, and minimum battery gates before starting jobs.
+const missedGraceWindow = 15 * time.Minute
+
+// Scheduler runs recurring backup schedules aligned to Android's system local timezone
+// and uses CLOCK_REALTIME_ALARM timerfd on Linux/Android so jobs fire reliably even
+// when the device is in deep sleep (Doze / suspend-to-RAM).
 type Scheduler struct {
 	store  *store.Store
 	engine *engine.Engine
 
 	mu        sync.Mutex
 	firedSlot map[string]string // scheduleID -> "YYYY-MM-DD HH:MM"
-	stopCh    chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wakeupCh  chan struct{}
 }
 
 func New(st *store.Store, eng *engine.Engine) *Scheduler {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
 		store:     st,
 		engine:    eng,
 		firedSlot: make(map[string]string),
-		stopCh:    make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
+		wakeupCh:  make(chan struct{}, 1),
 	}
 }
 
 func (s *Scheduler) Start() {
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-s.stopCh:
-				return
-			case now := <-ticker.C:
-				s.tick(now)
-			}
-		}
-	}()
+	go s.loop()
 }
 
 func (s *Scheduler) Stop() {
+	s.cancel()
+}
+
+// NotifyChanged wakes the scheduler loop immediately so newly created/edited schedules
+// recompute their next RTC wakeup alarm without waiting.
+func (s *Scheduler) NotifyChanged() {
 	select {
-	case <-s.stopCh:
+	case s.wakeupCh <- struct{}{}:
 	default:
-		close(s.stopCh)
 	}
 }
 
-func (s *Scheduler) tick(now time.Time) {
+func (s *Scheduler) loop() {
+	for {
+		if s.ctx.Err() != nil {
+			return
+		}
+		// Keep time.Local synced with Android persist.sys.timezone
+		android.SyncSystemTimezone(s.ctx)
+
+		now := time.Now()
+		nextWake := s.evaluateAndNextWake(now)
+
+		// Cap individual sleep at 5 minutes so timezone changes or wall-clock NTP jumps are caught quickly,
+		// while still waking up on exact second via CLOCK_REALTIME_ALARM if a schedule is sooner.
+		maxWake := now.Add(5 * time.Minute)
+		if nextWake.IsZero() || nextWake.After(maxWake) {
+			nextWake = maxWake
+		}
+		if nextWake.Before(now.Add(2 * time.Second)) {
+			nextWake = now.Add(2 * time.Second)
+		}
+
+		waitUntilRealtime(s.ctx, nextWake, s.wakeupCh)
+	}
+}
+
+func (s *Scheduler) evaluateAndNextWake(now time.Time) time.Time {
 	schedules, err := s.store.ListSchedules()
 	if err != nil || len(schedules) == 0 {
-		return
+		return time.Time{}
 	}
-	slot := now.Format("2006-01-02 15:04")
-	dow := int(now.Weekday()) // 0=Sun..6=Sat
 
+	var earliest time.Time
 	for _, sc := range schedules {
 		if !sc.Enabled {
 			continue
 		}
-		if sc.Hour != now.Hour() || sc.Minute != now.Minute() {
-			continue
-		}
-		if len(sc.DaysOfWeek) > 0 && !containsInt(sc.DaysOfWeek, dow) {
-			continue
-		}
-		s.mu.Lock()
-		already := s.firedSlot[sc.ID] == slot
-		if !already {
-			s.firedSlot[sc.ID] = slot
-		}
-		s.mu.Unlock()
-		if already {
-			continue
+
+		// Check if scheduled occurrence today (or just before midnight) falls inside [now - 15m, now]
+		if dueTime, ok := mostRecentOccurrence(sc, now); ok {
+			age := now.Sub(dueTime)
+			if age >= 0 && age <= missedGraceWindow {
+				slot := dueTime.Format("2006-01-02 15:04")
+				if !s.alreadyFired(sc, slot) {
+					s.markFired(sc.ID, slot)
+					log.Printf("[scheduler] firing schedule %s (%s) for local slot %s (now=%s, tz=%s)",
+						sc.ID, sc.Name, slot, now.Format(time.RFC3339), android.CurrentTimezone())
+					go s.TriggerSchedule(sc.ID, false)
+				}
+			}
 		}
 
-		go s.TriggerSchedule(sc.ID, false)
+		if nxt, ok := nextOccurrence(sc, now); ok {
+			if earliest.IsZero() || nxt.Before(earliest) {
+				earliest = nxt
+			}
+		}
 	}
+	return earliest
+}
+
+func (s *Scheduler) alreadyFired(sc model.Schedule, slot string) bool {
+	s.mu.Lock()
+	if s.firedSlot[sc.ID] == slot {
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+
+	// Also check persisted LastRunAt so daemon restarts within the 15m window won't double-fire
+	if sc.LastRunAt != nil {
+		lastLocal := sc.LastRunAt.In(time.Local)
+		if slotTime, err := time.ParseInLocation("2006-01-02 15:04", slot, time.Local); err == nil {
+			if !lastLocal.Before(slotTime) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Scheduler) markFired(id, slot string) {
+	s.mu.Lock()
+	s.firedSlot[id] = slot
+	s.mu.Unlock()
+}
+
+// mostRecentOccurrence returns the latest scheduled wall-clock occurrence <= now (checking today and yesterday).
+func mostRecentOccurrence(sc model.Schedule, now time.Time) (time.Time, bool) {
+	loc := now.Location()
+	for dayOffset := 0; dayOffset >= -1; dayOffset-- {
+		d := now.AddDate(0, 0, dayOffset)
+		cand := time.Date(d.Year(), d.Month(), d.Day(), sc.Hour, sc.Minute, 0, 0, loc)
+		if cand.After(now) {
+			continue
+		}
+		if len(sc.DaysOfWeek) > 0 && !containsInt(sc.DaysOfWeek, int(cand.Weekday())) {
+			continue
+		}
+		return cand, true
+	}
+	return time.Time{}, false
+}
+
+// nextOccurrence returns the earliest strictly future scheduled occurrence > now.
+func nextOccurrence(sc model.Schedule, now time.Time) (time.Time, bool) {
+	loc := now.Location()
+	for dayOffset := 0; dayOffset <= 7; dayOffset++ {
+		d := now.AddDate(0, 0, dayOffset)
+		cand := time.Date(d.Year(), d.Month(), d.Day(), sc.Hour, sc.Minute, 0, 0, loc)
+		if !cand.After(now) {
+			continue
+		}
+		if len(sc.DaysOfWeek) > 0 && !containsInt(sc.DaysOfWeek, int(cand.Weekday())) {
+			continue
+		}
+		return cand, true
+	}
+	return time.Time{}, false
 }
 
 // TriggerSchedule evaluates gates (unless force=true) and submits a backup job for the schedule.

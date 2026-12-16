@@ -129,6 +129,7 @@ func (s *Server) routes() {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.store.GetConfig()
+	tz := android.SyncSystemTimezone(r.Context())
 	activeID := ""
 	if cur := s.engine.CurrentJob(); cur != nil {
 		activeID = cur.OpID
@@ -140,6 +141,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		ResticVersion: s.resticVersion,
 		WakeLockHeld:  s.wakeLock.IsHeld(),
 		ActiveJobID:   activeID,
+		Timezone:      tz,
+		ServerTime:    time.Now().Format(time.RFC3339),
 		Device:        android.GetDeviceStatus(r.Context(), cfg.DefaultUserID),
 	})
 }
@@ -676,6 +679,7 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.scheduler.NotifyChanged()
 	writeJSON(w, http.StatusCreated, sc)
 }
 
@@ -704,6 +708,7 @@ func (s *Server) handleUpdateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.scheduler.NotifyChanged()
 	writeJSON(w, http.StatusOK, sc)
 }
 
@@ -713,6 +718,7 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "schedule not found")
 		return
 	}
+	s.scheduler.NotifyChanged()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 

@@ -31,6 +31,8 @@ data class HealthResponse(
     val resticVersion: String = "",
     val wakeLockHeld: Boolean = false,
     val activeJobId: String = "",
+    val timezone: String = "",
+    val serverTime: String = "",
     val device: DeviceStatus = DeviceStatus(),
 )
 

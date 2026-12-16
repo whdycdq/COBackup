@@ -398,5 +398,7 @@ type HealthResponse struct {
 	ResticVersion string       `json:"resticVersion"`
 	WakeLockHeld  bool         `json:"wakeLockHeld"`
 	ActiveJobID   string       `json:"activeJobId,omitempty"`
+	Timezone      string       `json:"timezone,omitempty"`
+	ServerTime    string       `json:"serverTime,omitempty"`
 	Device        DeviceStatus `json:"device"`
 }

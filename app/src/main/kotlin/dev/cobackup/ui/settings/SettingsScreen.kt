@@ -178,8 +178,13 @@ fun SettingsScreen(
                             }
                             val dev = h.device
                             val wifiText = if (dev.wifiConnected) "Wi-Fi ${if (dev.wifiSsid.isNotBlank()) "(${dev.wifiSsid})" else "已连"}" else "未连 Wi-Fi"
+                            val timeText = if (h.serverTime.isNotBlank()) {
+                                " · 时钟 ${formatShortTime(h.serverTime)} (${h.timezone.ifBlank { "Local" }})"
+                            } else {
+                                ""
+                            }
                             Text(
-                                text = "运行 ${h.uptimeSeconds}s · $wifiText · 电量 ${dev.batteryLevel}%${if (dev.charging) " 充电中" else ""}",
+                                text = "运行 ${h.uptimeSeconds}s · $wifiText · 电量 ${dev.batteryLevel}%${if (dev.charging) " 充电中" else ""}$timeText",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = scheme.onSurfaceVariant,
                             )
@@ -721,6 +726,9 @@ private fun AuditLogsSheet(
                                 text = "${rec.kind} #${rec.opId}",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = scheme.onSurface,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
                             )
                             CoStatusPill(
                                 text = rec.status,

@@ -30,7 +30,9 @@ func main() {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.Printf("COBackup daemon v%s starting (listen=%s, data=%s)", model.DaemonVersion, *listenAddr, *dataDir)
+	tzName := android.SyncSystemTimezone(context.Background())
+	log.Printf("COBackup daemon v%s starting (listen=%s, data=%s, tz=%s, local=%s)",
+		model.DaemonVersion, *listenAddr, *dataDir, tzName, time.Now().Format(time.RFC3339))
 
 	st, err := store.New(*dataDir, *credDir)
 	if err != nil {

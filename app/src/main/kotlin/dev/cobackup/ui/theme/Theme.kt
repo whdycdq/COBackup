@@ -192,7 +192,16 @@ fun formatSpeed(bps: Double): String {
     return "${formatBytes(bps.toLong())}/s"
 }
 
+private val localDateTimeFormatter: java.time.format.DateTimeFormatter =
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
 fun formatShortTime(iso: String): String {
-    if (iso.length < 16) return iso
-    return iso.substring(0, 16).replace('T', ' ')
+    if (iso.isBlank()) return ""
+    return runCatching {
+        java.time.OffsetDateTime.parse(iso)
+            .atZoneSameInstant(java.time.ZoneId.systemDefault())
+            .format(localDateTimeFormatter)
+    }.getOrElse {
+        if (iso.length >= 16) iso.substring(0, 16).replace('T', ' ') else iso
+    }
 }
