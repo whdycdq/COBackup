@@ -1,0 +1,6 @@
+id=cobackup
+name=COBackup Daemon
+version=v1.1.0
+versionCode=110
+author=COBackup
+description=Lightweight Go + Restic root backup daemon for COBackup (Apps, KernelSU Modules, Storage Files, Multi-Protocol Remotes & Space Monitoring).
