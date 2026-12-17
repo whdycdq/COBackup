@@ -22,9 +22,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.BookmarkAdd
@@ -81,8 +81,10 @@ import dev.cobackup.ui.components.CoTextField
 import dev.cobackup.ui.components.StatusTone
 import dev.cobackup.ui.theme.LocalBlurEnabled
 import dev.cobackup.ui.theme.MonoStyle
+import dev.cobackup.ui.theme.compareDisplayNames
 import dev.cobackup.ui.theme.formatBytes
 import dev.cobackup.ui.theme.formatShortTime
+import dev.cobackup.ui.theme.parseIsoEpochMillis
 
 private enum class BackupCategory(val label: String) {
     APPS("应用"),
@@ -98,9 +100,10 @@ private enum class AppFilter(val label: String) {
 }
 
 private enum class AppSort(val label: String) {
-    NAME("按名称"),
-    SIZE("按体积"),
-    RECENT("按更新"),
+    NAME("名称"),
+    BACKUP_TIME("备份时间"),
+    SIZE("体积"),
+    RECENT("更新"),
 }
 
 private val QuickStoragePresets = listOf(
@@ -126,6 +129,7 @@ fun AppsScreen(
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(AppFilter.USER) }
     var sort by remember { mutableStateOf(AppSort.NAME) }
+    var sortAscending by remember { mutableStateOf(true) }
     var selectedPkgs by remember { mutableStateOf(setOf<String>()) }
     var showBackupSheet by remember { mutableStateOf(false) }
 
@@ -139,27 +143,62 @@ fun AppsScreen(
     var showFileBackupSheet by remember { mutableStateOf(false) }
 
     val latestBackupByPkg = remember(uiState.snapshots) {
-        val map = HashMap<String, String>()
+        val map = HashMap<String, Pair<String, Long>>()
         for (s in uiState.snapshots) {
-            if (s.kind == "app" && s.packageName.isNotBlank() && !map.containsKey(s.packageName)) {
-                map[s.packageName] = s.time
+            if (s.kind == "app" && s.packageName.isNotBlank()) {
+                val ms = parseIsoEpochMillis(s.time)
+                val prev = map[s.packageName]
+                if (prev == null || ms > prev.second) {
+                    map[s.packageName] = s.time to ms
+                }
             }
         }
         map
     }
 
     val latestBackupByMod = remember(uiState.snapshots) {
-        val map = HashMap<String, String>()
+        val map = HashMap<String, Pair<String, Long>>()
         for (s in uiState.snapshots) {
-            if (s.kind == "module" && s.moduleId.isNotBlank() && !map.containsKey(s.moduleId)) {
-                map[s.moduleId] = s.time
+            if (s.kind == "module" && s.moduleId.isNotBlank()) {
+                val ms = parseIsoEpochMillis(s.time)
+                val prev = map[s.moduleId]
+                if (prev == null || ms > prev.second) {
+                    map[s.moduleId] = s.time to ms
+                }
             }
         }
         map
     }
 
-    val filteredApps = remember(uiState.installedApps, query, filter, sort, latestBackupByPkg) {
+    val filteredApps = remember(uiState.installedApps, query, filter, sort, sortAscending, latestBackupByPkg) {
         val q = query.trim().lowercase()
+        val comparator = when (sort) {
+            AppSort.NAME -> Comparator<InstalledAppInfo> { a, b ->
+                val cmp = compareDisplayNames(a.label, b.label)
+                if (sortAscending) cmp else -cmp
+            }
+            AppSort.BACKUP_TIME -> Comparator<InstalledAppInfo> { a, b ->
+                val ma = latestBackupByPkg[a.packageName]?.second
+                val mb = latestBackupByPkg[b.packageName]?.second
+                when {
+                    ma == null && mb == null -> compareDisplayNames(a.label, b.label)
+                    ma == null -> 1 // keep never-backed-up apps at bottom
+                    mb == null -> -1
+                    else -> {
+                        val cmp = ma.compareTo(mb)
+                        if (cmp != 0) (if (sortAscending) cmp else -cmp) else compareDisplayNames(a.label, b.label)
+                    }
+                }
+            }
+            AppSort.SIZE -> Comparator<InstalledAppInfo> { a, b ->
+                val cmp = a.apkSizeBytes.compareTo(b.apkSizeBytes)
+                if (cmp != 0) (if (sortAscending) cmp else -cmp) else compareDisplayNames(a.label, b.label)
+            }
+            AppSort.RECENT -> Comparator<InstalledAppInfo> { a, b ->
+                val cmp = a.lastUpdateTime.compareTo(b.lastUpdateTime)
+                if (cmp != 0) (if (sortAscending) cmp else -cmp) else compareDisplayNames(a.label, b.label)
+            }
+        }
         uiState.installedApps
             .asSequence()
             .filter { app ->
@@ -173,13 +212,7 @@ fun AppsScreen(
             .filter { app ->
                 q.isEmpty() || app.label.lowercase().contains(q) || app.packageName.lowercase().contains(q)
             }
-            .let { seq ->
-                when (sort) {
-                    AppSort.NAME -> seq.sortedBy { it.label.lowercase() }
-                    AppSort.SIZE -> seq.sortedByDescending { it.apkSizeBytes }
-                    AppSort.RECENT -> seq.sortedByDescending { it.lastUpdateTime }
-                }
-            }
+            .sortedWith(comparator)
             .toList()
     }
 
@@ -197,13 +230,6 @@ fun AppsScreen(
                 title = { Text("备份中心", fontWeight = FontWeight.Bold) },
                 useCouiBlur = blur,
                 actions = {
-                    if (category == BackupCategory.APPS) {
-                        TopAppBarButton(
-                            onClick = { sort = AppSort.entries[(sort.ordinal + 1) % AppSort.entries.size] },
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = "排序", modifier = Modifier.size(20.dp))
-                        }
-                    }
                     TopAppBarButton(
                         onClick = {
                             viewModel.loadApps()
@@ -290,7 +316,7 @@ fun AppsScreen(
                                 CoTextField(
                                     value = query,
                                     onValueChange = { query = it },
-                                    label = "搜索应用名或包名 · ${filteredApps.size} 个（${sort.label}）",
+                                    label = "搜索应用名或包名 · ${filteredApps.size} 个",
                                 )
                                 CoSegmentedControl(
                                     items = AppFilter.entries,
@@ -298,6 +324,32 @@ fun AppsScreen(
                                     onSelect = { filter = it },
                                     label = { it.label },
                                 )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CoSegmentedControl(
+                                        items = AppSort.entries,
+                                        selected = sort,
+                                        onSelect = { next ->
+                                            if (next == sort) {
+                                                sortAscending = !sortAscending
+                                            } else {
+                                                sort = next
+                                                sortAscending = (next == AppSort.NAME)
+                                            }
+                                        },
+                                        label = { it.label },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CoActionButton(
+                                        text = if (sortAscending) "正序" else "倒序",
+                                        leadingIcon = if (sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                        onClick = { sortAscending = !sortAscending },
+                                        minHeight = 38.dp,
+                                    )
+                                }
                             }
                         }
 
@@ -313,7 +365,7 @@ fun AppsScreen(
                                 AppItemCard(
                                     app = app,
                                     selected = isSelected,
-                                    lastBackupIso = latestBackupByPkg[app.packageName],
+                                    lastBackupIso = latestBackupByPkg[app.packageName]?.first,
                                     viewModel = viewModel,
                                     onToggle = {
                                         selectedPkgs = if (isSelected) selectedPkgs - app.packageName else selectedPkgs + app.packageName
@@ -368,7 +420,7 @@ fun AppsScreen(
                                 ModuleItemCard(
                                     mod = mod,
                                     selected = isSelected,
-                                    lastBackupIso = latestBackupByMod[mod.id],
+                                    lastBackupIso = latestBackupByMod[mod.id]?.first,
                                     onToggle = {
                                         selectedModIds = if (isSelected) selectedModIds - mod.id else selectedModIds + mod.id
                                     },

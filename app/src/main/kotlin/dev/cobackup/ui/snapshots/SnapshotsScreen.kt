@@ -18,7 +18,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
@@ -42,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,6 +67,7 @@ import dev.cobackup.ui.components.CoActionButton
 import dev.cobackup.ui.components.CoCard
 import dev.cobackup.ui.components.CoConfirmDialog
 import dev.cobackup.ui.components.CoDivider
+import dev.cobackup.ui.components.CoIconDisc
 import dev.cobackup.ui.components.CoMenuRow
 import dev.cobackup.ui.components.CoSegmentedControl
 import dev.cobackup.ui.components.CoStatusPill
@@ -71,8 +76,10 @@ import dev.cobackup.ui.components.CoTextField
 import dev.cobackup.ui.components.StatusTone
 import dev.cobackup.ui.theme.LocalBlurEnabled
 import dev.cobackup.ui.theme.MonoStyle
+import dev.cobackup.ui.theme.compareDisplayNames
 import dev.cobackup.ui.theme.formatBytes
 import dev.cobackup.ui.theme.formatShortTime
+import dev.cobackup.ui.theme.parseIsoEpochMillis
 
 private enum class SnapshotFilter(val label: String, val kind: String?) {
     ALL("全部", null),
@@ -81,11 +88,24 @@ private enum class SnapshotFilter(val label: String, val kind: String?) {
     FILES("存储文件", "files"),
 }
 
+private enum class SnapshotInstallFilter(val label: String) {
+    ALL("全部状态"),
+    NOT_INSTALLED("未安装"),
+    INSTALLED("已安装"),
+}
+
+private enum class SnapshotSortField(val label: String) {
+    TIME("备份时间"),
+    NAME("名称"),
+}
+
 private data class SnapshotGroup(
     val groupKey: String,
     val kind: String,
     val displayLabel: String,
     val subtitle: String,
+    val isInstalled: Boolean?, // null when not applicable (files) or still loading
+    val latestEpochMs: Long,
     val snapshots: List<SnapshotInfo>,
 )
 
@@ -97,8 +117,12 @@ fun SnapshotsScreen(
 ) {
     val scheme = CouiTheme.colorScheme
     val blur = LocalBlurEnabled.current
+    val selfPackageName = LocalContext.current.packageName
     var query by remember { mutableStateOf("") }
     var snapFilter by remember { mutableStateOf(SnapshotFilter.ALL) }
+    var installFilter by remember { mutableStateOf(SnapshotInstallFilter.ALL) }
+    var sortField by remember { mutableStateOf(SnapshotSortField.TIME) }
+    var sortAscending by remember { mutableStateOf(false) }
     var expandedKey by remember { mutableStateOf<String?>(null) }
     var selectedSnap by remember { mutableStateOf<SnapshotInfo?>(null) }
     var pendingDeleteSnap by remember { mutableStateOf<SnapshotInfo?>(null) }
@@ -111,9 +135,26 @@ fun SnapshotsScreen(
     val appLabelByPkg = remember(uiState.installedApps) {
         uiState.installedApps.associate { it.packageName to it.label }
     }
+    val installedPkgSet = remember(uiState.installedApps, selfPackageName) {
+        uiState.installedApps.mapTo(HashSet(uiState.installedApps.size + 1)) { it.packageName }.apply {
+            add(selfPackageName)
+        }
+    }
+    val installedModIds = remember(uiState.ksuModules) {
+        uiState.ksuModules.map { it.id }.toSet()
+    }
+    val appsLoaded = !uiState.loadingApps
+    val modsLoaded = uiState.connected && !uiState.loadingModules
 
-    val groups = remember(uiState.snapshots, query, snapFilter, appLabelByPkg) {
-        val q = query.trim().lowercase()
+    val baseGroups = remember(
+        uiState.snapshots,
+        snapFilter,
+        appLabelByPkg,
+        installedPkgSet,
+        installedModIds,
+        appsLoaded,
+        modsLoaded,
+    ) {
         uiState.snapshots
             .filter { snapFilter.kind == null || it.kind == snapFilter.kind }
             .groupBy { s ->
@@ -123,14 +164,18 @@ fun SnapshotsScreen(
                     else -> "app:${s.packageName.ifBlank { s.shortId }}"
                 }
             }
-            .map { (key, snaps) ->
+            .map { (key, rawSnaps) ->
+                val snaps = rawSnaps.sortedByDescending { parseIsoEpochMillis(it.time) }
                 val first = snaps.first()
+                val latestMs = parseIsoEpochMillis(first.time)
                 when (first.kind) {
                     "module" -> SnapshotGroup(
                         groupKey = key,
                         kind = "module",
                         displayLabel = first.appLabel.ifBlank { first.moduleId },
                         subtitle = "KSU 模块 · ${first.moduleId}",
+                        isInstalled = if (modsLoaded && first.moduleId.isNotBlank()) installedModIds.contains(first.moduleId) else null,
+                        latestEpochMs = latestMs,
                         snapshots = snaps,
                     )
                     "files" -> SnapshotGroup(
@@ -138,6 +183,8 @@ fun SnapshotsScreen(
                         kind = "files",
                         displayLabel = first.appLabel.ifBlank { first.fileSetId.ifBlank { "存储文件" } },
                         subtitle = "存储文件 · ${first.paths.firstOrNull().orEmpty()}",
+                        isInstalled = null,
+                        latestEpochMs = latestMs,
                         snapshots = snaps,
                     )
                     else -> SnapshotGroup(
@@ -147,14 +194,51 @@ fun SnapshotsScreen(
                             ?: snaps.firstOrNull { it.appLabel.isNotBlank() }?.appLabel
                             ?: first.packageName,
                         subtitle = first.packageName,
+                        isInstalled = if (appsLoaded && first.packageName.isNotBlank()) installedPkgSet.contains(first.packageName) else null,
+                        latestEpochMs = latestMs,
                         snapshots = snaps,
                     )
+                }
+            }
+    }
+
+    val notInstalledCount = remember(baseGroups) {
+        baseGroups.count { it.isInstalled == false }
+    }
+
+    val groups = remember(baseGroups, snapFilter, installFilter, query, sortField, sortAscending) {
+        val q = query.trim().lowercase()
+        val effectiveInstallFilter = if (snapFilter == SnapshotFilter.FILES) SnapshotInstallFilter.ALL else installFilter
+        val filtered = baseGroups
+            .filter { g ->
+                when (effectiveInstallFilter) {
+                    SnapshotInstallFilter.ALL -> true
+                    SnapshotInstallFilter.NOT_INSTALLED -> g.isInstalled == false
+                    SnapshotInstallFilter.INSTALLED -> g.isInstalled == true
                 }
             }
             .filter { g ->
                 q.isEmpty() || g.displayLabel.lowercase().contains(q) || g.subtitle.lowercase().contains(q)
             }
-            .sortedByDescending { it.snapshots.firstOrNull()?.time.orEmpty() }
+        val comparator = when (sortField) {
+            SnapshotSortField.TIME -> Comparator<SnapshotGroup> { a, b ->
+                val cmp = a.latestEpochMs.compareTo(b.latestEpochMs)
+                if (cmp != 0) {
+                    if (sortAscending) cmp else -cmp
+                } else {
+                    compareDisplayNames(a.displayLabel, b.displayLabel)
+                }
+            }
+            SnapshotSortField.NAME -> Comparator<SnapshotGroup> { a, b ->
+                val cmp = compareDisplayNames(a.displayLabel, b.displayLabel)
+                if (cmp != 0) {
+                    if (sortAscending) cmp else -cmp
+                } else {
+                    b.latestEpochMs.compareTo(a.latestEpochMs)
+                }
+            }
+        }
+        filtered.sortedWith(comparator)
     }
 
     // Prune any stale selections if snapshots reloaded/deleted
@@ -165,7 +249,10 @@ fun SnapshotsScreen(
 
     val currentStats = uiState.repoStats[uiState.selectedRepoId]
     val loadingStats = uiState.loadingStatsRepoId == uiState.selectedRepoId
-    val allVisibleSelected = groups.isNotEmpty() && groups.all { activeSelections.containsKey(it.groupKey) }
+    val visibleSelectedCount = remember(groups, activeSelections) {
+        groups.count { activeSelections.containsKey(it.groupKey) }
+    }
+    val allVisibleSelected = groups.isNotEmpty() && visibleSelectedCount == groups.size
 
     CouiScaffold(
         modifier = Modifier.fillMaxSize(),
@@ -176,6 +263,8 @@ fun SnapshotsScreen(
                 useCouiBlur = blur,
                 actions = {
                     TopAppBarButton(onClick = {
+                        viewModel.loadApps()
+                        viewModel.loadModules()
                         viewModel.loadSnapshots()
                         if (uiState.selectedRepoId.isNotBlank()) {
                             viewModel.loadRepoStats(uiState.selectedRepoId, silent = true)
@@ -237,14 +326,95 @@ fun SnapshotsScreen(
                         CoSegmentedControl(
                             items = SnapshotFilter.entries,
                             selected = snapFilter,
-                            onSelect = { snapFilter = it },
+                            onSelect = { next ->
+                                snapFilter = next
+                                if (next == SnapshotFilter.FILES) {
+                                    installFilter = SnapshotInstallFilter.ALL
+                                }
+                            },
                             label = { it.label },
                         )
+                        if (snapFilter != SnapshotFilter.FILES) {
+                            CoSegmentedControl(
+                                items = SnapshotInstallFilter.entries,
+                                selected = installFilter,
+                                onSelect = { installFilter = it },
+                                label = { item ->
+                                    if (item == SnapshotInstallFilter.NOT_INSTALLED && appsLoaded) {
+                                        "未安装 ($notInstalledCount)"
+                                    } else {
+                                        item.label
+                                    }
+                                },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CoSegmentedControl(
+                                items = SnapshotSortField.entries,
+                                selected = sortField,
+                                onSelect = { field ->
+                                    if (field == sortField) {
+                                        sortAscending = !sortAscending
+                                    } else {
+                                        sortField = field
+                                        sortAscending = (field == SnapshotSortField.NAME)
+                                    }
+                                },
+                                label = { it.label },
+                                modifier = Modifier.weight(1f),
+                            )
+                            CoActionButton(
+                                text = if (sortAscending) "正序" else "倒序",
+                                leadingIcon = if (sortAscending) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                onClick = { sortAscending = !sortAscending },
+                                minHeight = 38.dp,
+                            )
+                        }
                         CoTextField(
                             value = query,
                             onValueChange = { query = it },
                             label = "搜索应用 / 模块 / 文件夹快照",
                         )
+                    }
+                }
+
+                // One-tap batch restore banner when filtering remote-only (uninstalled) items
+                if (snapFilter != SnapshotFilter.FILES && installFilter == SnapshotInstallFilter.NOT_INSTALLED && groups.isNotEmpty()) {
+                    item(key = "uninstalled_banner") {
+                        CoCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                CoIconDisc(icon = Icons.Rounded.CloudDownload, tint = scheme.controlAccent, size = 38.dp, iconSize = 19.dp)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "发现 ${groups.size} 项本地未安装",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = scheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "远端已有备份，默认选用每项最新快照",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
+                                    )
+                                }
+                                CoActionButton(
+                                    text = "一键全选恢复",
+                                    onClick = {
+                                        selectedByGroup = groups.associate { it.groupKey to it.snapshots.first() }
+                                        showBatchRestoreSheet = true
+                                    },
+                                    primary = true,
+                                    minHeight = 36.dp,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -257,10 +427,10 @@ fun SnapshotsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = if (activeSelections.isEmpty()) {
-                                    "勾选多选默认选中最新快照"
-                                } else {
-                                    "已选 ${activeSelections.size} / ${groups.size} 项"
+                                text = when {
+                                    activeSelections.isEmpty() -> "勾选多选默认选中最新快照"
+                                    activeSelections.size > visibleSelectedCount -> "已选 ${activeSelections.size} 项（当前 $visibleSelectedCount / ${groups.size}）"
+                                    else -> "已选 $visibleSelectedCount / ${groups.size} 项"
                                 },
                                 style = MaterialTheme.typography.labelLarge,
                                 color = scheme.onSurfaceVariant,
@@ -272,7 +442,7 @@ fun SnapshotsScreen(
                                     selectedByGroup = if (allVisibleSelected) {
                                         activeSelections - groups.map { it.groupKey }.toSet()
                                     } else {
-                                        activeSelections + groups.associate { it.groupKey to it.snapshots.first() }
+                                        groups.associate { it.groupKey to it.snapshots.first() }
                                     }
                                 },
                                 primary = !allVisibleSelected,
@@ -305,12 +475,20 @@ fun SnapshotsScreen(
                     }
                 } else if (groups.isEmpty()) {
                     item(key = "empty") {
+                        val (emptyTitle, emptyDesc) = when {
+                            snapFilter != SnapshotFilter.FILES && installFilter == SnapshotInstallFilter.NOT_INSTALLED && !appsLoaded ->
+                                "正在扫描本地已安装应用..." to "扫描完成后将自动对比远端快照列表。"
+                            snapFilter != SnapshotFilter.FILES && installFilter == SnapshotInstallFilter.NOT_INSTALLED && query.isBlank() && uiState.snapshots.isNotEmpty() ->
+                                "没有缺失的未安装项目" to "当前分类下远端已备份的应用与模块均已安装在本机。"
+                            else ->
+                                "暂无匹配快照" to "调整筛选条件，或前往「备份」发起首次增量备份。"
+                        }
                         CoCard(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(20.dp)) {
-                                Text("暂无匹配快照", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                                Text(emptyTitle, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    "前往「备份」选择应用、KernelSU 模块或存储文件夹发起首次增量备份。",
+                                    emptyDesc,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = scheme.onSurfaceVariant,
                                 )
@@ -379,6 +557,9 @@ fun SnapshotsScreen(
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
                                             CoStatusPill(text = "$kindTag · ${group.snapshots.size}", tone = kindTone)
+                                            if (group.isInstalled == false) {
+                                                CoStatusPill(text = "未安装", tone = StatusTone.Amber)
+                                            }
                                         }
                                         Text(
                                             text = group.subtitle,
@@ -730,6 +911,7 @@ private fun BatchRestoreOptionsSheet(
             )
 
             if (appCount > 0) {
+                val missingApkCount = selectedSnapshots.count { it.kind == "app" && !it.hasApk }
                 CoCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("应用恢复方式", style = MaterialTheme.typography.titleSmall, color = scheme.onSurface)
@@ -745,6 +927,13 @@ private fun BatchRestoreOptionsSheet(
                                 }
                             },
                         )
+                        if (missingApkCount > 0 && appMode == "full") {
+                            Text(
+                                text = "提示：其中 $missingApkCount 个应用快照不含 APK，将自动回退为仅恢复数据。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFD97706),
+                            )
+                        }
                     }
                 }
             }

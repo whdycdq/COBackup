@@ -195,6 +195,23 @@ fun formatSpeed(bps: Double): String {
 private val localDateTimeFormatter: java.time.format.DateTimeFormatter =
     java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
+private val zhCollator: java.text.Collator =
+    java.text.Collator.getInstance(java.util.Locale.CHINA).apply {
+        strength = java.text.Collator.PRIMARY
+    }
+
+fun parseIsoEpochMillis(iso: String): Long {
+    if (iso.isBlank()) return 0L
+    return runCatching {
+        java.time.OffsetDateTime.parse(iso).toInstant().toEpochMilli()
+    }.getOrElse { 0L }
+}
+
+fun compareDisplayNames(a: String, b: String): Int {
+    val primary = synchronized(zhCollator) { zhCollator.compare(a, b) }
+    return if (primary != 0) primary else a.compareTo(b, ignoreCase = true)
+}
+
 fun formatShortTime(iso: String): String {
     if (iso.isBlank()) return ""
     return runCatching {

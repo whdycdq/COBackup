@@ -224,6 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 _uiState.update { it.copy(activeJob = job) }
                                 val kindName = when (job.kind) {
                                     "restore" -> "应用恢复"
+                                    "restore_batch" -> "批量恢复"
                                     "backup_modules" -> "模块备份"
                                     "restore_modules" -> "模块恢复"
                                     "backup_files" -> "文件备份"
@@ -232,6 +233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 notify("$kindName 结束：成功 ${job.succeeded} / 警告 ${job.warnings} / 失败 ${job.failed}")
                             }
+                            loadApps()
                             refreshAllData()
                         }
                         "log" -> {
