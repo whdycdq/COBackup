@@ -445,20 +445,38 @@ func SyncRestoreDir(ctx context.Context, srcDir, targetDir string, preserveLibSy
 	return nil
 }
 
-// FixInternalOwnership restores UID/GID and SELinux context on /data/user and /data/user_de directories.
+// FixInternalOwnership restores UID/GID and SELinux MLS context on /data/user and /data/user_de directories.
+// Uses -h (no-dereference) so symlinks (including dangling symlinks like WeChat's cso/scope/*)
+// receive the app's exact MLS categories (e.g. :c156,c257,c512,c768), and NEVER runs restorecon
+// after chcon because restorecon strips dynamic per-UID MLS categories on symlinks.
 func FixInternalOwnership(ctx context.Context, dir string, own DataDirOwnership) error {
 	if !PathExistsInInitNS(ctx, dir) {
 		return nil
 	}
 	if own.UID != "" && own.GID != "" {
-		if _, stderr, err := RunOutput(ctx, 120*time.Second, true, "chown", "-R", own.UID+":"+own.GID, dir); err != nil {
-			return fmt.Errorf("chown %s: %w (%s)", dir, err, strings.TrimSpace(stderr))
+		if _, stderr, err := RunOutput(ctx, 180*time.Second, true, "chown", "-Rh", own.UID+":"+own.GID, dir); err != nil {
+			return fmt.Errorf("chown -Rh %s: %w (%s)", dir, err, strings.TrimSpace(stderr))
+		}
+		// Restore Android's per-app cache GID (uid + 10000 = u0_aXXX_cache) on cache/code_cache dirs
+		if uidNum, err := strconv.Atoi(own.UID); err == nil && uidNum >= 10000 {
+			cacheGID := strconv.Itoa(uidNum + 10000)
+			for _, sub := range []string{"cache", "code_cache"} {
+				subPath := filepath.Join(dir, sub)
+				if PathExistsInInitNS(ctx, subPath) {
+					_, _, _ = RunOutput(ctx, 30*time.Second, true, "chown", "-Rh", own.UID+":"+cacheGID, subPath)
+				}
+			}
 		}
 	}
 	if own.Context != "" {
-		_, _, _ = RunOutput(ctx, 120*time.Second, true, "chcon", "-R", own.Context, dir)
+		// Apply exact MLS context including symlinks (-h). Do NOT run restorecon afterward!
+		if _, _, err := RunOutput(ctx, 180*time.Second, true, "chcon", "-Rh", own.Context, dir); err != nil {
+			// Fallback if older toybox lacks -h on chcon
+			_, _, _ = RunOutput(ctx, 180*time.Second, true, "chcon", "-R", own.Context, dir)
+		}
+	} else {
+		_, _, _ = RunOutput(ctx, 180*time.Second, true, "restorecon", "-R", dir)
 	}
-	_, _, _ = RunOutput(ctx, 120*time.Second, true, "restorecon", "-R", dir)
 	return nil
 }
 
