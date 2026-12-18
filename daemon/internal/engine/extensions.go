@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,16 +110,18 @@ func (e *Engine) runModuleBackup(ctx context.Context, opID string, repo model.Re
 			continue
 		}
 
-		paths := []string{modPath}
+		companions := android.DiscoverModuleCompanionPaths(modID, modPath)
+		paths := append([]string{modPath}, companions...)
 		meta := model.KsuModuleMetadata{
-			ID:          modID,
-			Name:        label,
-			Version:     modInfo.Version,
-			VersionCode: modInfo.VersionCode,
-			Author:      modInfo.Author,
-			Description: modInfo.Description,
-			Enabled:     modInfo.Enabled,
-			BackupTime:  time.Now().UTC(),
+			ID:             modID,
+			Name:           label,
+			Version:        modInfo.Version,
+			VersionCode:    modInfo.VersionCode,
+			Author:         modInfo.Author,
+			Description:    modInfo.Description,
+			Enabled:        modInfo.Enabled,
+			CompanionPaths: companions,
+			BackupTime:     time.Now().UTC(),
 		}
 		metaPath := filepath.Join(e.store.MetaDir(), "module_"+modID+".json")
 		if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
@@ -165,7 +168,11 @@ func (e *Engine) runModuleBackup(ctx context.Context, opID string, repo model.Re
 			})
 			continue
 		}
-		e.logEvent("info", fmt.Sprintf("模块备份完成 %s (%s)", label, shortID(summary.SnapshotID)))
+		extraInfo := ""
+		if len(companions) > 0 {
+			extraInfo = fmt.Sprintf("（含 %d 个伴随路径: %s）", len(companions), strings.Join(companions, ", "))
+		}
+		e.logEvent("info", fmt.Sprintf("模块备份完成 %s (%s)%s", label, shortID(summary.SnapshotID), extraInfo))
 		e.recordAppResult(model.AppJobResult{
 			PackageName: modID,
 			AppLabel:    label,
@@ -174,7 +181,7 @@ func (e *Engine) runModuleBackup(ctx context.Context, opID string, repo model.Re
 			DataAdded:   summary.DataAdded,
 			TotalBytes:  summary.TotalBytesProcessed,
 			DurationMs:  time.Since(start).Milliseconds(),
-			Message:     fmt.Sprintf("快照 %s（新增 %s）", shortID(summary.SnapshotID), formatBytes(summary.DataAdded)),
+			Message:     fmt.Sprintf("快照 %s（新增 %s）%s", shortID(summary.SnapshotID), formatBytes(summary.DataAdded), extraInfo),
 		})
 	}
 
@@ -268,12 +275,13 @@ func (e *Engine) runModuleRestore(ctx context.Context, opID string, repo model.R
 		}
 
 		e.updateJob(func(j *model.JobState) { j.Phase = "fixing_perms" })
-		srcMod := filepath.Join(stageDir, "data", "adb", "modules", modID)
-		if err := android.RestoreKsuModule(ctx, srcMod, modID, item.StageOnly); err != nil {
-			_ = os.RemoveAll(stageDir)
+		label, restoredCompanions, warnings, err := restoreSingleModule(ctx, stageDir, modID, item.StageOnly)
+		_ = os.RemoveAll(stageDir)
+		if err != nil {
 			e.logEvent("error", fmt.Sprintf("恢复模块失败 %s: %v", modID, err))
 			e.recordAppResult(model.AppJobResult{
 				PackageName: modID,
+				AppLabel:    label,
 				Status:      "failed",
 				SnapshotID:  item.SnapshotID,
 				DurationMs:  time.Since(start).Milliseconds(),
@@ -281,16 +289,25 @@ func (e *Engine) runModuleRestore(ctx context.Context, opID string, repo model.R
 			})
 			continue
 		}
-
-		_ = os.RemoveAll(stageDir)
-		e.logEvent("info", fmt.Sprintf("模块 %s 恢复完成（重启生效）", modID))
+		st := "ok"
+		msg := "模块已恢复，重启设备后生效"
+		if len(restoredCompanions) > 0 {
+			msg = fmt.Sprintf("模块及 %d 个伴随路径已恢复，重启生效", len(restoredCompanions))
+		}
+		if len(warnings) > 0 {
+			st = "warn"
+			msg = strings.Join(warnings, "; ")
+			e.logEvent("warn", fmt.Sprintf("模块 %s 恢复完成但有警告: %s", label, msg))
+		} else {
+			e.logEvent("info", fmt.Sprintf("模块 %s 恢复完成（重启生效）", label))
+		}
 		e.recordAppResult(model.AppJobResult{
 			PackageName: modID,
-			AppLabel:    modID,
-			Status:      "ok",
+			AppLabel:    label,
+			Status:      st,
 			SnapshotID:  item.SnapshotID,
 			DurationMs:  time.Since(start).Milliseconds(),
-			Message:     "模块已恢复，重启设备后生效",
+			Message:     msg,
 		})
 	}
 
@@ -789,14 +806,22 @@ func (e *Engine) runBatchRestore(ctx context.Context, opID string, repo model.Re
 			e.recordAppResult(model.AppJobResult{PackageName: modID, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
 			continue
 		}
-		srcMod := filepath.Join(stageDir, "data", "adb", "modules", modID)
-		if err := android.RestoreKsuModule(ctx, srcMod, modID, item.StageOnly); err != nil {
-			_ = os.RemoveAll(stageDir)
-			e.recordAppResult(model.AppJobResult{PackageName: modID, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
+		label, restoredCompanions, warnings, err := restoreSingleModule(ctx, stageDir, modID, item.StageOnly)
+		_ = os.RemoveAll(stageDir)
+		if err != nil {
+			e.recordAppResult(model.AppJobResult{PackageName: modID, AppLabel: label, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
 			continue
 		}
-		_ = os.RemoveAll(stageDir)
-		e.recordAppResult(model.AppJobResult{PackageName: modID, AppLabel: modID, Status: "ok", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: "模块已恢复（重启生效）"})
+		st := "ok"
+		msg := "模块已恢复（重启生效）"
+		if len(restoredCompanions) > 0 {
+			msg = fmt.Sprintf("模块及 %d 个伴随路径已恢复（重启生效）", len(restoredCompanions))
+		}
+		if len(warnings) > 0 {
+			st = "warn"
+			msg = strings.Join(warnings, "; ")
+		}
+		e.recordAppResult(model.AppJobResult{PackageName: modID, AppLabel: label, Status: st, SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: msg})
 	}
 
 	// 3. Restore Storage File Snapshots
@@ -843,4 +868,69 @@ func (e *Engine) runBatchRestore(ctx context.Context, opID string, repo model.Re
 	}
 
 	e.finalizeGenericJob(ctx)
+}
+
+
+func loadStagedModuleMetadata(stageDir, modID string) (model.KsuModuleMetadata, bool) {
+	var meta model.KsuModuleMetadata
+	var found string
+	targetName := "module_" + modID + ".json"
+	_ = filepath.WalkDir(stageDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if filepath.Base(filepath.Dir(path)) == "meta" && d.Name() == targetName {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if found == "" {
+		return meta, false
+	}
+	raw, err := os.ReadFile(found)
+	if err != nil || json.Unmarshal(raw, &meta) != nil {
+		return meta, false
+	}
+	return meta, true
+}
+
+func restoreSingleModule(ctx context.Context, stageDir, modID string, stageOnly bool) (string, []string, []string, error) {
+	srcMod := filepath.Join(stageDir, "data", "adb", "modules", modID)
+	meta, hasMeta := loadStagedModuleMetadata(stageDir, modID)
+	label := modID
+	if hasMeta && meta.Name != "" {
+		label = meta.Name
+	}
+	if err := android.RestoreKsuModule(ctx, srcMod, modID, stageOnly); err != nil {
+		return label, nil, nil, err
+	}
+	var restored []string
+	var warnings []string
+	if hasMeta && len(meta.CompanionPaths) > 0 {
+		restored, warnings = android.RestoreModuleCompanionPaths(ctx, stageDir, meta.CompanionPaths)
+	}
+	// Warn if scripts in the restored module reference companion /data/adb/... paths that are still missing
+	// (e.g. snapshot created by an older version before companion path backup was added).
+	targetDir := filepath.Join(android.KsuModulesDir, modID)
+	if stageOnly {
+		targetDir = filepath.Join(android.KsuModulesUpdateDir, modID)
+	}
+	var missing []string
+	for _, ref := range android.FindScriptReferencedModuleCompanionPaths(targetDir) {
+		// Skip alternative ksu/service.d if /data/adb/service.d/<same> already exists
+		if strings.HasPrefix(ref, "/data/adb/ksu/service.d/") {
+			alt := "/data/adb/service.d/" + filepath.Base(ref)
+			if android.PathExistsInInitNS(ctx, alt) {
+				continue
+			}
+		}
+		if !android.PathExistsInInitNS(ctx, ref) {
+			missing = append(missing, ref)
+		}
+	}
+	if len(missing) > 0 {
+		warnings = append(warnings, fmt.Sprintf("缺少外部数据/脚本: %s（旧快照未包含，请用新版重新备份或重刷该模块）", strings.Join(missing, ", ")))
+	}
+	return label, restored, warnings, nil
 }

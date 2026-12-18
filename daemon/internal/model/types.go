@@ -157,14 +157,15 @@ type KsuModuleInfo struct {
 
 // KsuModuleMetadata is persisted inside each module snapshot at meta/module_<id>.json.
 type KsuModuleMetadata struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Version     string    `json:"version"`
-	VersionCode string    `json:"versionCode"`
-	Author      string    `json:"author"`
-	Description string    `json:"description"`
-	Enabled     bool      `json:"enabled"`
-	BackupTime  time.Time `json:"backupTime"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`
+	Version        string    `json:"version"`
+	VersionCode    string    `json:"versionCode"`
+	Author         string    `json:"author"`
+	Description    string    `json:"description"`
+	Enabled        bool      `json:"enabled"`
+	CompanionPaths []string  `json:"companionPaths,omitempty"`
+	BackupTime     time.Time `json:"backupTime"`
 }
 
 // StorageEntry represents a file or directory returned by the device storage browser.
