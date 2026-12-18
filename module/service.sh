@@ -8,30 +8,15 @@ CREDDIR="/data/misc_ce/0/cobackup/creds"
 LOGFILE="$DATADIR/logs/backupd.log"
 PIDFILE="$DATADIR/run/backupd.pid"
 WDPIDFILE="$DATADIR/run/watchdog.pid"
+WDBOOTFILE="$DATADIR/run/watchdog.boot"
 
-# Wait for boot completion
-while [ "$(getprop sys.boot_completed)" != "1" ]; do
-    sleep 2
-done
+BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
 
-mkdir -p "$DATADIR/run" "$DATADIR/logs" "$DATADIR/cache" "$DATADIR/staging" "$DATADIR/meta"
-chmod 0700 "$DATADIR" "$DATADIR/run" "$DATADIR/logs"
-chmod 0755 "$BIN" "$RESTIC" 2>/dev/null
-
-# Single-instance guard (check both watchdog and backupd)
-for pf in "$WDPIDFILE" "$PIDFILE"; do
-    if [ -f "$pf" ]; then
-        OLD_PID="$(cat "$pf" 2>/dev/null)"
-        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-            exit 0
-        fi
-    fi
-done
-
-# Launch supervised watchdog loop in background
-(
-    echo $$ > "$WDPIDFILE"
-    trap 'rm -f "$WDPIDFILE"' EXIT
+# Internal watchdog entry point (runs in a fresh exec'd session with all parent CLOEXEC fds closed)
+if [ "$1" = "--watchdog" ]; then
+    echo "$$" > "$WDPIDFILE"
+    echo "$BOOT_ID" > "$WDBOOTFILE"
+    trap 'rm -f "$WDPIDFILE" "$WDBOOTFILE"' EXIT
     while true; do
         # Rotate log if > 5MB
         if [ -f "$LOGFILE" ]; then
@@ -54,4 +39,68 @@ done
         echo "cobackup_job" > /sys/power/wake_unlock 2>/dev/null
         sleep 3
     done
-) &
+    exit 0
+fi
+
+# Wait for boot completion
+while [ "$(getprop sys.boot_completed)" != "1" ]; do
+    sleep 2
+done
+
+mkdir -p "$DATADIR/run" "$DATADIR/logs" "$DATADIR/cache" "$DATADIR/staging" "$DATADIR/meta"
+chmod 0700 "$DATADIR" "$DATADIR/run" "$DATADIR/logs"
+chmod 0755 "$BIN" "$RESTIC" 2>/dev/null
+
+BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+
+is_backupd_running() {
+    if [ -f "$PIDFILE" ]; then
+        OLD_PID="$(cat "$PIDFILE" 2>/dev/null)"
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            CMD="$(tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null)"
+            case "$CMD" in
+                *backupd*) return 0 ;;
+            esac
+        fi
+        rm -f "$PIDFILE"
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f "cobackup/bin/arm64-v8a/backupd" >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+is_watchdog_running() {
+    if [ -f "$WDPIDFILE" ] && [ -f "$WDBOOTFILE" ]; then
+        OLD_BOOT="$(cat "$WDBOOTFILE" 2>/dev/null)"
+        OLD_PID="$(cat "$WDPIDFILE" 2>/dev/null)"
+        # Only trust watchdog.pid if created during THIS boot and cmdline is our watchdog
+        if [ -n "$OLD_BOOT" ] && [ "$OLD_BOOT" = "$BOOT_ID" ] && [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            CMD="$(tr '\0' ' ' < "/proc/$OLD_PID/cmdline" 2>/dev/null)"
+            case "$CMD" in
+                *--watchdog*|*service.sh*) return 0 ;;
+            esac
+        fi
+    fi
+    # Stale pidfile from previous boot (or reused by an unrelated process like qvrservice)
+    rm -f "$WDPIDFILE" "$WDBOOTFILE"
+    return 1
+}
+
+# Single-instance guard (immune to stale PID files & PID reuse across reboots)
+if is_backupd_running || is_watchdog_running; then
+    exit 0
+fi
+
+# Launch watchdog in a detached exec'd session so caller (adb/libsu/ksud) exits immediately
+SELF="$MODDIR/service.sh"
+[ -f "$SELF" ] || SELF="$0"
+if command -v setsid >/dev/null 2>&1; then
+    setsid /system/bin/sh "$SELF" --watchdog </dev/null >/dev/null 2>&1 &
+else
+    nohup /system/bin/sh "$SELF" --watchdog </dev/null >/dev/null 2>&1 &
+fi
+
+# Record the actual background watchdog PID ($!), NOT the parent shell PID ($$)
+echo "$!" > "$WDPIDFILE"
+echo "$BOOT_ID" > "$WDBOOTFILE"
