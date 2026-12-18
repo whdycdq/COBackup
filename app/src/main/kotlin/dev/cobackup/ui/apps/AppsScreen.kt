@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -70,6 +71,7 @@ import dev.cobackup.ui.UiState
 import dev.cobackup.ui.components.ActiveJobBanner
 import dev.cobackup.ui.components.CoActionButton
 import dev.cobackup.ui.components.CoCard
+import dev.cobackup.ui.components.CoConfirmDialog
 import dev.cobackup.ui.components.CoDivider
 import dev.cobackup.ui.components.CoIconDisc
 import dev.cobackup.ui.components.CoMenuRow
@@ -136,6 +138,7 @@ fun AppsScreen(
     // KSU module selection state
     var selectedModIds by remember { mutableStateOf(setOf<String>()) }
     var showModBackupSheet by remember { mutableStateOf(false) }
+    var showAdbBackupConfirm by remember { mutableStateOf(false) }
 
     // Storage file selection state
     var selectedPaths by remember { mutableStateOf(setOf<String>()) }
@@ -376,6 +379,33 @@ fun AppsScreen(
                     }
 
                     BackupCategory.MODULES -> {
+                        item(key = "adb_env_card") {
+                            CoCard(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    CoIconDisc(icon = Icons.Rounded.Security, tint = scheme.controlAccent, size = 40.dp, iconSize = 20.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("完整 Root 环境 (/data/adb)", style = MaterialTheme.typography.titleSmall, color = scheme.onSurface)
+                                        Text(
+                                            "一键备份全部模块及 agh/box/lspd 等外置数据与 service.d 脚本，保留逐文件 SELinux 标签，还原前自动生成回滚包。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = scheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    CoActionButton(
+                                        text = "整备",
+                                        onClick = { showAdbBackupConfirm = true },
+                                        enabled = uiState.repos.isNotEmpty() && uiState.connected,
+                                        primary = true,
+                                        minHeight = 36.dp,
+                                    )
+                                }
+                            }
+                        }
+
                         item(key = "mod_header") {
                             CoSectionTitle(
                                 title = "已安装的 KernelSU / Magisk 模块 (${uiState.ksuModules.size})",
@@ -702,6 +732,24 @@ fun AppsScreen(
                 selectedModIds = emptySet()
             },
         )
+    }
+
+    if (showAdbBackupConfirm) {
+        val targetRepo = uiState.repos.firstOrNull { it.id == uiState.selectedRepoId } ?: uiState.repos.firstOrNull()
+        if (targetRepo != null) {
+            CoConfirmDialog(
+                title = "整备 Root 环境 (/data/adb)",
+                message = "将把 /data/adb 下的全部模块、外置数据目录及 service.d 脚本备份到仓库「${targetRepo.name}」（自动排除 COBackup 临时缓存与日志）。确定开始？",
+                confirmText = "开始备份",
+                onConfirm = {
+                    viewModel.startAdbEnvBackup(targetRepo.id)
+                    showAdbBackupConfirm = false
+                },
+                onDismiss = { showAdbBackupConfirm = false },
+            )
+        } else {
+            showAdbBackupConfirm = false
+        }
     }
 
     if (showFileBackupSheet) {

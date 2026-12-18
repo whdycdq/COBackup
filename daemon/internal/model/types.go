@@ -243,6 +243,17 @@ type ModuleRestoreRequest struct {
 	Items  []ModuleRestoreItem `json:"items"`
 }
 
+type AdbEnvBackupRequest struct {
+	RepoID  string `json:"repoId"`
+	Label   string `json:"label,omitempty"`
+	Trigger string `json:"trigger,omitempty"`
+}
+
+type AdbEnvRestoreRequest struct {
+	RepoID     string `json:"repoId"`
+	SnapshotID string `json:"snapshotId"`
+}
+
 // FileBackupRequest initiates a storage directory/file backup job.
 type FileBackupRequest struct {
 	RepoID    string   `json:"repoId"`

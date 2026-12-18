@@ -196,6 +196,19 @@ data class ModuleRestoreRequest(
 )
 
 @Serializable
+data class AdbEnvBackupRequest(
+    val repoId: String,
+    val label: String = "Root 环境 (/data/adb)",
+    val trigger: String = "manual",
+)
+
+@Serializable
+data class AdbEnvRestoreRequest(
+    val repoId: String,
+    val snapshotId: String,
+)
+
+@Serializable
 data class FileBackupRequest(
     val repoId: String,
     val fileSetId: String = "",

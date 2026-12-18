@@ -275,7 +275,7 @@ func (e *Engine) runModuleRestore(ctx context.Context, opID string, repo model.R
 		}
 
 		e.updateJob(func(j *model.JobState) { j.Phase = "fixing_perms" })
-		label, restoredCompanions, warnings, err := restoreSingleModule(ctx, stageDir, modID, item.StageOnly)
+		label, restoredCompanions, rollbackPath, warnings, err := restoreSingleModule(ctx, opID, stageDir, modID, item.StageOnly)
 		_ = os.RemoveAll(stageDir)
 		if err != nil {
 			e.logEvent("error", fmt.Sprintf("恢复模块失败 %s: %v", modID, err))
@@ -288,6 +288,9 @@ func (e *Engine) runModuleRestore(ctx context.Context, opID string, repo model.R
 				Message:     err.Error(),
 			})
 			continue
+		}
+		if rollbackPath != "" {
+			e.logEvent("info", fmt.Sprintf("已为 %s 创建还原前回滚包: %s", label, rollbackPath))
 		}
 		st := "ok"
 		msg := "模块已恢复，重启设备后生效"
@@ -806,11 +809,14 @@ func (e *Engine) runBatchRestore(ctx context.Context, opID string, repo model.Re
 			e.recordAppResult(model.AppJobResult{PackageName: modID, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
 			continue
 		}
-		label, restoredCompanions, warnings, err := restoreSingleModule(ctx, stageDir, modID, item.StageOnly)
+		label, restoredCompanions, rollbackPath, warnings, err := restoreSingleModule(ctx, opID, stageDir, modID, item.StageOnly)
 		_ = os.RemoveAll(stageDir)
 		if err != nil {
 			e.recordAppResult(model.AppJobResult{PackageName: modID, AppLabel: label, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
 			continue
+		}
+		if rollbackPath != "" {
+			e.logEvent("info", fmt.Sprintf("已为 %s 创建还原前回滚包: %s", label, rollbackPath))
 		}
 		st := "ok"
 		msg := "模块已恢复（重启生效）"
@@ -895,15 +901,37 @@ func loadStagedModuleMetadata(stageDir, modID string) (model.KsuModuleMetadata, 
 	return meta, true
 }
 
-func restoreSingleModule(ctx context.Context, stageDir, modID string, stageOnly bool) (string, []string, []string, error) {
+func restoreSingleModule(ctx context.Context, opID, stageDir, modID string, stageOnly bool) (string, []string, string, []string, error) {
 	srcMod := filepath.Join(stageDir, "data", "adb", "modules", modID)
+	if !android.PathExistsInInitNS(ctx, srcMod) {
+		return modID, nil, "", nil, fmt.Errorf("快照中未找到模块目录: %s", srcMod)
+	}
 	meta, hasMeta := loadStagedModuleMetadata(stageDir, modID)
 	label := modID
 	if hasMeta && meta.Name != "" {
 		label = meta.Name
 	}
+	targetDir := filepath.Join(android.KsuModulesDir, modID)
+	if stageOnly {
+		targetDir = filepath.Join(android.KsuModulesUpdateDir, modID)
+	}
+
+	// Mandatory rollback archive of existing live paths BEFORE any destructive overwrite
+	rollbackTargets := []string{targetDir}
+	if hasMeta {
+		for _, cp := range meta.CompanionPaths {
+			if norm := android.NormalizeAdbCompanionPath(cp); norm != "" {
+				rollbackTargets = append(rollbackTargets, norm)
+			}
+		}
+	}
+	rollbackPath, rbErr := android.CreateAdbRollbackArchive(ctx, opID+"_"+modID, rollbackTargets)
+	if rbErr != nil {
+		return label, nil, "", nil, rbErr
+	}
+
 	if err := android.RestoreKsuModule(ctx, srcMod, modID, stageOnly); err != nil {
-		return label, nil, nil, err
+		return label, nil, rollbackPath, nil, err
 	}
 	var restored []string
 	var warnings []string
@@ -912,10 +940,6 @@ func restoreSingleModule(ctx context.Context, stageDir, modID string, stageOnly 
 	}
 	// Warn if scripts in the restored module reference companion /data/adb/... paths that are still missing
 	// (e.g. snapshot created by an older version before companion path backup was added).
-	targetDir := filepath.Join(android.KsuModulesDir, modID)
-	if stageOnly {
-		targetDir = filepath.Join(android.KsuModulesUpdateDir, modID)
-	}
 	var missing []string
 	for _, ref := range android.FindScriptReferencedModuleCompanionPaths(targetDir) {
 		// Skip alternative ksu/service.d if /data/adb/service.d/<same> already exists
@@ -932,5 +956,236 @@ func restoreSingleModule(ctx context.Context, stageDir, modID string, stageOnly 
 	if len(missing) > 0 {
 		warnings = append(warnings, fmt.Sprintf("缺少外部数据/脚本: %s（旧快照未包含，请用新版重新备份或重刷该模块）", strings.Join(missing, ", ")))
 	}
-	return label, restored, warnings, nil
+	return label, restored, rollbackPath, warnings, nil
+}
+
+// StartAdbEnvBackup backs up the entire /data/adb Root environment (modules, companion dirs, service.d scripts)
+// excluding COBackup's own volatile state, preserving exact per-file SELinux contexts and xattrs via restic.
+func (e *Engine) StartAdbEnvBackup(req model.AdbEnvBackupRequest) (string, error) {
+	if req.RepoID == "" {
+		return "", fmt.Errorf("repoId is required")
+	}
+	repo, err := e.store.GetRepo(req.RepoID)
+	if err != nil {
+		return "", fmt.Errorf("repo not found: %w", err)
+	}
+	sec, err := e.store.GetRepoSecrets(req.RepoID)
+	if err != nil {
+		return "", fmt.Errorf("repo credentials unavailable: %w", err)
+	}
+	e.mu.Lock()
+	if e.activeJob != nil {
+		e.mu.Unlock()
+		return "", ErrJobAlreadyRunning
+	}
+	opID := store.NewID("adbbkp")
+	ctx, cancel := context.WithCancel(context.Background())
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		label = "Root 环境 (/data/adb)"
+	}
+	trigger := req.Trigger
+	if trigger == "" {
+		trigger = "manual"
+	}
+	e.activeJob = &model.JobState{
+		OpID:         opID,
+		Kind:         "backup_adb",
+		RepoID:       req.RepoID,
+		Status:       "running",
+		Phase:        "backing_up",
+		CurrentIndex: 1,
+		TotalCount:   1,
+		CurrentLabel: label,
+		StartedAt:    time.Now(),
+		Trigger:      trigger,
+		Results:      make([]model.AppJobResult, 0, 1),
+	}
+	e.activeCancel = cancel
+	e.mu.Unlock()
+
+	go e.runAdbEnvBackup(ctx, opID, label, repo, sec)
+	return opID, nil
+}
+
+func (e *Engine) runAdbEnvBackup(ctx context.Context, opID, label string, repo model.Repo, sec model.RepoSecrets) {
+	_ = e.wakeLock.Acquire()
+	defer e.wakeLock.Release()
+
+	start := time.Now()
+	e.logEvent("info", fmt.Sprintf("开始整备 Root 环境 /data/adb (%s -> %s)", opID, repo.Name))
+	e.emitProgress()
+
+	excludes := []string{
+		"/data/adb/cobackup/staging",
+		"/data/adb/cobackup/logs",
+		"/data/adb/cobackup/cache",
+		"/data/adb/cobackup/run",
+		"/data/adb/modules_update",
+		"*.lock",
+		"lock",
+	}
+	tags := []string{
+		"cobackup",
+		"kind:adb",
+		"label:" + sanitizeTag(label),
+	}
+	summary, err := e.restic.Backup(ctx, repo, sec, restic.BackupOptions{
+		Tags:     tags,
+		Excludes: excludes,
+		Paths:    []string{"/data/adb"},
+	}, func(up restic.ProgressUpdate) {
+		e.updateJob(func(j *model.JobState) {
+			j.AppPercent = up.PercentDone
+			j.OverallPercent = up.PercentDone
+			j.SpeedBps = up.SpeedBps
+			j.BytesDone = up.BytesDone
+			j.BytesTotal = up.TotalBytes
+			j.ETASeconds = int64(up.SecondsRemaining)
+		})
+	})
+	if ctx.Err() != nil {
+		e.finishJob("cancelled", "用户取消了 Root 环境备份")
+		return
+	}
+	if err != nil {
+		e.logEvent("error", fmt.Sprintf("Root 环境备份失败: %v", err))
+		e.recordAppResult(model.AppJobResult{PackageName: "/data/adb", AppLabel: label, Status: "failed", DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
+		e.finishJob("failed", err.Error())
+		return
+	}
+	msg := fmt.Sprintf("快照 %s（新增 %s）", shortID(summary.SnapshotID), formatBytes(summary.DataAdded))
+	e.logEvent("info", fmt.Sprintf("Root 环境 /data/adb 备份完成: %s", msg))
+	e.recordAppResult(model.AppJobResult{
+		PackageName: "/data/adb",
+		AppLabel:    label,
+		Status:      "ok",
+		SnapshotID:  summary.SnapshotID,
+		DataAdded:   summary.DataAdded,
+		TotalBytes:  summary.TotalBytesProcessed,
+		DurationMs:  time.Since(start).Milliseconds(),
+		Message:     msg,
+	})
+	e.finalizeGenericJob(ctx)
+}
+
+// StartAdbEnvRestore overlays a /data/adb snapshot back onto the live /data/adb tree after taking
+// a mandatory rollback archive of every target path that will be overwritten.
+func (e *Engine) StartAdbEnvRestore(req model.AdbEnvRestoreRequest) (string, error) {
+	if req.RepoID == "" || req.SnapshotID == "" {
+		return "", fmt.Errorf("repoId and snapshotId are required")
+	}
+	repo, err := e.store.GetRepo(req.RepoID)
+	if err != nil {
+		return "", fmt.Errorf("repo not found: %w", err)
+	}
+	sec, err := e.store.GetRepoSecrets(req.RepoID)
+	if err != nil {
+		return "", fmt.Errorf("repo credentials unavailable: %w", err)
+	}
+	e.mu.Lock()
+	if e.activeJob != nil {
+		e.mu.Unlock()
+		return "", ErrJobAlreadyRunning
+	}
+	opID := store.NewID("adbrst")
+	ctx, cancel := context.WithCancel(context.Background())
+	e.activeJob = &model.JobState{
+		OpID:         opID,
+		Kind:         "restore_adb",
+		RepoID:       req.RepoID,
+		Status:       "running",
+		Phase:        "restoring",
+		CurrentIndex: 1,
+		TotalCount:   1,
+		CurrentLabel: "Root 环境 (/data/adb)",
+		StartedAt:    time.Now(),
+		Trigger:      "manual",
+		Results:      make([]model.AppJobResult, 0, 1),
+	}
+	e.activeCancel = cancel
+	e.mu.Unlock()
+
+	go e.runAdbEnvRestore(ctx, opID, repo, sec, req)
+	return opID, nil
+}
+
+func (e *Engine) runAdbEnvRestore(ctx context.Context, opID string, repo model.Repo, sec model.RepoSecrets, req model.AdbEnvRestoreRequest) {
+	_ = e.wakeLock.Acquire()
+	defer e.wakeLock.Release()
+
+	start := time.Now()
+	stageDir := filepath.Join(e.store.StageDir(), opID)
+	defer os.RemoveAll(stageDir)
+
+	e.logEvent("info", fmt.Sprintf("开始还原 Root 环境 /data/adb (快照 %s)", shortID(req.SnapshotID)))
+	e.emitProgress()
+
+	err := e.restic.Restore(ctx, repo, sec, req.SnapshotID, stageDir, func(up restic.ProgressUpdate) {
+		e.updateJob(func(j *model.JobState) {
+			j.AppPercent = up.PercentDone
+			j.OverallPercent = up.PercentDone * 0.7
+			j.SpeedBps = up.SpeedBps
+			j.BytesDone = up.BytesDone
+			j.BytesTotal = up.TotalBytes
+		})
+	})
+	if ctx.Err() != nil {
+		e.finishJob("cancelled", "用户取消了 Root 环境还原")
+		return
+	}
+	if err != nil {
+		e.logEvent("error", fmt.Sprintf("Root 环境解压失败: %v", err))
+		e.recordAppResult(model.AppJobResult{PackageName: "/data/adb", AppLabel: "Root 环境 (/data/adb)", Status: "failed", SnapshotID: req.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
+		e.finishJob("failed", err.Error())
+		return
+	}
+
+	e.updateJob(func(j *model.JobState) { j.Phase = "fixing_perms"; j.OverallPercent = 0.8 })
+	targets := android.PlanAdbEnvRestoreTargets(stageDir)
+	if len(targets) == 0 {
+		msg := "快照中无可还原的 /data/adb 模块或数据目录"
+		e.recordAppResult(model.AppJobResult{PackageName: "/data/adb", AppLabel: "Root 环境 (/data/adb)", Status: "failed", SnapshotID: req.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: msg})
+		e.finishJob("failed", msg)
+		return
+	}
+	rollbackPath, rbErr := android.CreateAdbRollbackArchive(ctx, opID, targets)
+	if rbErr != nil {
+		e.logEvent("error", rbErr.Error())
+		e.recordAppResult(model.AppJobResult{PackageName: "/data/adb", AppLabel: "Root 环境 (/data/adb)", Status: "failed", SnapshotID: req.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: rbErr.Error()})
+		e.finishJob("failed", rbErr.Error())
+		return
+	}
+	if rollbackPath != "" {
+		e.logEvent("info", fmt.Sprintf("已生成还原前回滚包: %s", rollbackPath))
+	}
+
+	restored, warnings, err := android.RestoreAdbEnvTree(ctx, stageDir)
+	if err != nil {
+		e.logEvent("error", fmt.Sprintf("Root 环境还原失败: %v", err))
+		e.recordAppResult(model.AppJobResult{PackageName: "/data/adb", AppLabel: "Root 环境 (/data/adb)", Status: "failed", SnapshotID: req.SnapshotID, DurationMs: time.Since(start).Milliseconds(), Message: err.Error()})
+		e.finishJob("failed", err.Error())
+		return
+	}
+	st := "ok"
+	msg := fmt.Sprintf("已还原 %d 项（重启生效）", len(restored))
+	if rollbackPath != "" {
+		msg += fmt.Sprintf("，回滚包: %s", filepath.Base(rollbackPath))
+	}
+	if len(warnings) > 0 {
+		st = "warn"
+		msg = msg + "；警告: " + strings.Join(warnings, "; ")
+		e.logEvent("warn", msg)
+	} else {
+		e.logEvent("info", "Root 环境还原完成: "+msg)
+	}
+	e.recordAppResult(model.AppJobResult{
+		PackageName: "/data/adb",
+		AppLabel:    "Root 环境 (/data/adb)",
+		Status:      st,
+		SnapshotID:  req.SnapshotID,
+		DurationMs:  time.Since(start).Milliseconds(),
+		Message:     msg,
+	})
+	e.finalizeGenericJob(ctx)
 }

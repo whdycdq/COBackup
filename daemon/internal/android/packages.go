@@ -486,24 +486,25 @@ func FixExternalOwnership(ctx context.Context, kind, dir string, appUID string) 
 	if !PathExistsInInitNS(ctx, dir) {
 		return
 	}
-	// Android 11+ FUSE/sdcardfs conventions:
-	// Android/data/<pkg>  -> <appUID>:ext_data_rw (fallback media_rw:media_rw)
-	// Android/obb/<pkg>   -> <appUID>:ext_obb_rw  (fallback media_rw:media_rw)
-	// Android/media/<pkg> -> media_rw:media_rw (1023:1023)
+	// Android 11+ FUSE/sdcardfs numeric GIDs (more reliable than group names if /etc/group is minimal):
+	// Android/data/<pkg>  -> <appUID>:1078 (ext_data_rw)
+	// Android/obb/<pkg>   -> <appUID>:1079 (ext_obb_rw)
+	// Android/media/<pkg> -> <appUID>:1023 (media_rw)
 	owner := "1023:1023"
 	if appUID != "" {
 		switch kind {
 		case "data":
-			owner = appUID + ":ext_data_rw"
+			owner = appUID + ":1078"
 		case "obb":
-			owner = appUID + ":ext_obb_rw"
+			owner = appUID + ":1079"
 		case "media":
-			owner = "1023:1023"
+			owner = appUID + ":1023"
 		}
 	}
-	if _, _, err := RunOutput(ctx, 120*time.Second, true, "chown", "-R", owner, dir); err != nil {
-		// Fallback to media_rw (1023:1023) if ext_data_rw group name doesn't exist
-		_, _, _ = RunOutput(ctx, 120*time.Second, true, "chown", "-R", "1023:1023", dir)
+	if _, _, err := RunOutput(ctx, 120*time.Second, true, "chown", "-Rh", owner, dir); err != nil {
+		if _, _, err2 := RunOutput(ctx, 120*time.Second, true, "chown", "-R", owner, dir); err2 != nil {
+			_, _, _ = RunOutput(ctx, 120*time.Second, true, "chown", "-R", "1023:1023", dir)
+		}
 	}
 	_, _, _ = RunOutput(ctx, 120*time.Second, true, "chmod", "-R", "u+rwX,g+rwX", dir)
 	_, _, _ = RunOutput(ctx, 120*time.Second, true, "restorecon", "-R", dir)

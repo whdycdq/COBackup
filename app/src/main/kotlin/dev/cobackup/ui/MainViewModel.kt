@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.cobackup.data.AdbEnvBackupRequest
+import dev.cobackup.data.AdbEnvRestoreRequest
 import dev.cobackup.data.AppRepository
 import dev.cobackup.data.AuditRecord
 import dev.cobackup.data.BackupRequest
@@ -227,6 +229,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     "restore_batch" -> "批量恢复"
                                     "backup_modules" -> "模块备份"
                                     "restore_modules" -> "模块恢复"
+                                    "backup_adb" -> "Root 环境备份"
+                                    "restore_adb" -> "Root 环境恢复"
                                     "backup_files" -> "文件备份"
                                     "restore_files" -> "文件恢复"
                                     else -> "应用备份"
@@ -409,6 +413,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             client.startModuleRestore(ModuleRestoreRequest(repoId = repoId, items = items))
                 .onSuccess { notify("已提交模块恢复（${items.size} 个）") }
                 .onFailure { notify("启动模块恢复失败: ${it.message}") }
+        }
+    }
+
+    fun startAdbEnvBackup(repoId: String) {
+        viewModelScope.launch {
+            client.startAdbEnvBackup(AdbEnvBackupRequest(repoId = repoId))
+                .onSuccess { notify("已提交完整 Root 环境 (/data/adb) 备份") }
+                .onFailure { notify("启动 Root 环境备份失败: ${it.message}") }
+        }
+    }
+
+    fun startAdbEnvRestore(repoId: String, snapshotId: String) {
+        viewModelScope.launch {
+            client.startAdbEnvRestore(AdbEnvRestoreRequest(repoId = repoId, snapshotId = snapshotId))
+                .onSuccess { notify("已提交 Root 环境还原（将先自动生成回滚包）") }
+                .onFailure { notify("启动 Root 环境还原失败: ${it.message}") }
         }
     }
 

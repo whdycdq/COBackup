@@ -156,9 +156,14 @@ fun SnapshotsScreen(
         modsLoaded,
     ) {
         uiState.snapshots
-            .filter { snapFilter.kind == null || it.kind == snapFilter.kind }
+            .filter {
+                snapFilter.kind == null ||
+                    it.kind == snapFilter.kind ||
+                    (snapFilter == SnapshotFilter.MODULES && it.kind == "adb")
+            }
             .groupBy { s ->
                 when (s.kind) {
+                    "adb" -> "adb:root"
                     "module" -> "mod:${s.moduleId.ifBlank { s.shortId }}"
                     "files" -> "files:${s.fileSetId.ifBlank { s.appLabel.ifBlank { s.shortId } }}"
                     else -> "app:${s.packageName.ifBlank { s.shortId }}"
@@ -169,6 +174,15 @@ fun SnapshotsScreen(
                 val first = snaps.first()
                 val latestMs = parseIsoEpochMillis(first.time)
                 when (first.kind) {
+                    "adb" -> SnapshotGroup(
+                        groupKey = key,
+                        kind = "adb",
+                        displayLabel = first.appLabel.ifBlank { "Root 环境 (/data/adb)" },
+                        subtitle = "完整 /data/adb 模块与外置数据",
+                        isInstalled = null,
+                        latestEpochMs = latestMs,
+                        snapshots = snaps,
+                    )
                     "module" -> SnapshotGroup(
                         groupKey = key,
                         kind = "module",
@@ -442,7 +456,7 @@ fun SnapshotsScreen(
                                     selectedByGroup = if (allVisibleSelected) {
                                         activeSelections - groups.map { it.groupKey }.toSet()
                                     } else {
-                                        groups.associate { it.groupKey to it.snapshots.first() }
+                                        groups.filter { it.kind != "adb" }.associate { it.groupKey to it.snapshots.first() }
                                     }
                                 },
                                 primary = !allVisibleSelected,
@@ -502,11 +516,13 @@ fun SnapshotsScreen(
                         val chosenSnap = activeSelections[group.groupKey]
                         val isChecked = chosenSnap != null
                         val kindTone = when (group.kind) {
+                            "adb" -> StatusTone.Coral
                             "module" -> StatusTone.Amber
                             "files" -> StatusTone.Emerald
                             else -> StatusTone.Blue
                         }
                         val kindTag = when (group.kind) {
+                            "adb" -> "Root 环境"
                             "module" -> "模块"
                             "files" -> "文件"
                             else -> "应用"
@@ -535,7 +551,9 @@ fun SnapshotsScreen(
                                 ) {
                                     Checkbox(
                                         checked = isChecked,
+                                        enabled = group.kind != "adb",
                                         onCheckedChange = {
+                                            if (group.kind == "adb") return@Checkbox
                                             selectedByGroup = if (isChecked) {
                                                 activeSelections - group.groupKey
                                             } else {
@@ -758,6 +776,23 @@ fun SnapshotsScreen(
                 Spacer(Modifier.height(4.dp))
 
                 when (snap.kind) {
+                    "adb" -> {
+                        CoActionButton(
+                            text = "覆盖还原至 /data/adb（自动先生成回滚包）",
+                            leadingIcon = Icons.Rounded.Restore,
+                            onClick = {
+                                viewModel.startAdbEnvRestore(uiState.selectedRepoId, snap.id)
+                                selectedSnap = null
+                            },
+                            primary = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "不会清空无关目录，也不会覆盖正在运行的 COBackup 与 Root 守护进程；回滚包保存在 /sdcard/COBackup_Rollback/，还原后需重启生效。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
                     "module" -> {
                         CoActionButton(
                             text = "直接恢复至 /data/adb/modules（推荐，重启生效）",

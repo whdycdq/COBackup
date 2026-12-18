@@ -109,6 +109,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/jobs/restore", s.handleStartRestore)
 	s.mux.HandleFunc("POST /api/v1/jobs/backup-modules", s.handleStartModuleBackup)
 	s.mux.HandleFunc("POST /api/v1/jobs/restore-modules", s.handleStartModuleRestore)
+	s.mux.HandleFunc("POST /api/v1/jobs/backup-adb", s.handleStartAdbEnvBackup)
+	s.mux.HandleFunc("POST /api/v1/jobs/restore-adb", s.handleStartAdbEnvRestore)
 	s.mux.HandleFunc("POST /api/v1/jobs/backup-files", s.handleStartFileBackup)
 	s.mux.HandleFunc("POST /api/v1/jobs/restore-files", s.handleStartFileRestore)
 	s.mux.HandleFunc("POST /api/v1/jobs/restore-batch", s.handleStartBatchRestore)
@@ -547,6 +549,26 @@ func (s *Server) handleStartModuleRestore(w http.ResponseWriter, r *http.Request
 		return
 	}
 	opID, err := s.engine.StartModuleRestore(req)
+	writeJobStartResp(w, opID, err)
+}
+
+func (s *Server) handleStartAdbEnvBackup(w http.ResponseWriter, r *http.Request) {
+	var req model.AdbEnvBackupRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	opID, err := s.engine.StartAdbEnvBackup(req)
+	writeJobStartResp(w, opID, err)
+}
+
+func (s *Server) handleStartAdbEnvRestore(w http.ResponseWriter, r *http.Request) {
+	var req model.AdbEnvRestoreRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	opID, err := s.engine.StartAdbEnvRestore(req)
 	writeJobStartResp(w, opID, err)
 }
 

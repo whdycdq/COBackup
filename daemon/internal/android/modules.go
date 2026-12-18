@@ -17,6 +17,7 @@ import (
 
 const KsuModulesDir = "/data/adb/modules"
 const KsuModulesUpdateDir = "/data/adb/modules_update"
+const AdbRollbackDir = "/data/media/0/COBackup_Rollback"
 
 // ListKsuModules scans /data/adb/modules/* and parses module.prop + disk usage.
 func ListKsuModules(ctx context.Context) ([]model.KsuModuleInfo, error) {
@@ -63,12 +64,96 @@ func ListKsuModules(ctx context.Context) ([]model.KsuModuleInfo, error) {
 	return out, nil
 }
 
-// RestoreKsuModule copies a staged module directory into /data/adb/modules/<id> (or modules_update/<id>),
-// sets root ownership (including symlinks) + executable permissions on scripts/binaries,
-// and applies KernelSU's default SELinux context (u:object_r:system_file:s0).
-// IMPORTANT: Never run `restorecon -R` under /data/adb/modules because Android's file_contexts
-// maps /data/adb(/.*)? to u:object_r:adb_data_file:s0, which breaks OverlayFS/Magic Mount reads
-// from system_server (e.g. FontManagerService hanging on boot when mounting font modules).
+// MoveOrCopyPreserve moves src to dst atomically on the same filesystem (preserving 100% of
+// per-file SELinux contexts, xattrs such as trusted.overlay.*, security.capability, ACLs,
+// modes, ownership, mtimes, and symlinks — unlike toybox `cp -a` which strips xattrs/SELinux).
+// Falls back to `cp -a --preserve=motcxa` if src and dst are on different filesystems.
+// Caller MUST create a rollback archive before calling this when dst already exists.
+func MoveOrCopyPreserve(ctx context.Context, src, dst string) error {
+	parent := filepath.Dir(dst)
+	if _, stderr, err := RunOutput(ctx, 10*time.Second, true, "mkdir", "-p", parent); err != nil {
+		return fmt.Errorf("mkdir %s: %w (%s)", parent, err, strings.TrimSpace(stderr))
+	}
+	script := fmt.Sprintf(
+		`rm -rf "%s" && mv "%s" "%s" 2>/dev/null || { rm -rf "%s" && cp -a --preserve=motcxa "%s" "%s" 2>/dev/null; } || { rm -rf "%s" && cp -a "%s" "%s"; }`,
+		dst, src, dst,
+		dst, src, dst,
+		dst, src, dst,
+	)
+	if _, stderr, err := RunOutput(ctx, 180*time.Second, true, "sh", "-c", script); err != nil {
+		return fmt.Errorf("move/copy %s -> %s: %w (%s)", src, dst, err, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// CreateAdbRollbackArchive saves all currently-existing /data/adb/... paths into a compressed
+// tar.gz archive OUTSIDE /data/adb (under /data/media/0/COBackup_Rollback/<opID>.tar.gz) before
+// any destructive overwrite. Returns ("", nil) if none of the target paths currently exist.
+// If any target exists and archiving fails, returns an error so the caller MUST abort restore.
+func CreateAdbRollbackArchive(ctx context.Context, opID string, absPaths []string) (string, error) {
+	seen := make(map[string]bool)
+	var rels []string
+	for _, p := range absPaths {
+		clean := filepath.ToSlash(filepath.Clean(strings.TrimRight(p, "/")))
+		if !strings.HasPrefix(clean, "/data/adb/") {
+			continue
+		}
+		rel := strings.TrimPrefix(clean, "/data/adb/")
+		if rel == "" || strings.Contains(rel, "..") || seen[rel] {
+			continue
+		}
+		if _, err := os.Lstat(clean); err == nil {
+			seen[rel] = true
+			rels = append(rels, rel)
+		}
+	}
+	if len(rels) == 0 {
+		return "", nil
+	}
+	sort.Strings(rels)
+
+	if _, stderr, err := RunOutput(ctx, 10*time.Second, true, "mkdir", "-p", AdbRollbackDir); err != nil {
+		return "", fmt.Errorf("无法创建回滚目录 %s: %w (%s)", AdbRollbackDir, err, strings.TrimSpace(stderr))
+	}
+	outPath := filepath.Join(AdbRollbackDir, opID+".tar.gz")
+	// Quote relative paths safely for shell invocation
+	var quoted []string
+	for _, r := range rels {
+		quoted = append(quoted, `"`+strings.ReplaceAll(r, `"`, `\"`)+`"`)
+	}
+	relArgs := strings.Join(quoted, " ")
+	script := fmt.Sprintf(
+		`(tar --selinux -cf - -C /data/adb %s 2>/dev/null || tar -cf - -C /data/adb %s 2>/dev/null) | gzip -c > "%s"`,
+		relArgs, relArgs, outPath,
+	)
+	if _, stderr, err := RunOutput(ctx, 180*time.Second, true, "sh", "-c", script); err != nil {
+		_ = os.Remove(outPath)
+		return "", fmt.Errorf("生成回滚包失败（已中止还原以保护现有模块）: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	info, err := os.Stat(outPath)
+	if err != nil || info.Size() == 0 {
+		_ = os.Remove(outPath)
+		return "", fmt.Errorf("生成的回滚包为空（已中止还原以保护现有模块）")
+	}
+	_, _, _ = RunOutput(ctx, 5*time.Second, true, "chown", "1023:1023", AdbRollbackDir, outPath)
+	return outPath, nil
+}
+
+// fixLegacyModuleSelinux upgrades a restored module whose root context was saved as
+// u:object_r:adb_data_file:s0 (from an older broken restorecon snapshot) back to
+// u:object_r:system_file:s0 so OverlayFS/Magic Mount cannot trigger a FontManagerService bootloop.
+// Valid per-file contexts (system_file, vendor_file, ksu_file, etc.) are left untouched.
+func fixLegacyModuleSelinux(ctx context.Context, modDir string) {
+	if readSelinuxViaLs(ctx, modDir) == "u:object_r:adb_data_file:s0" {
+		if _, _, err := RunOutput(ctx, 30*time.Second, true, "chcon", "-Rh", "u:object_r:system_file:s0", modDir); err != nil {
+			_, _, _ = RunOutput(ctx, 30*time.Second, true, "chcon", "-R", "u:object_r:system_file:s0", modDir)
+		}
+	}
+}
+
+// RestoreKsuModule atomically moves a staged module directory into /data/adb/modules/<id>
+// (or modules_update/<id>), preserving exact per-file SELinux contexts, xattrs, ownership,
+// and permissions restored by restic (no blanket restorecon or blanket chcon).
 func RestoreKsuModule(ctx context.Context, srcDir, moduleID string, stageOnly bool) error {
 	if !PathExistsInInitNS(ctx, srcDir) {
 		return fmt.Errorf("快照中未找到模块目录: %s", srcDir)
@@ -78,19 +163,14 @@ func RestoreKsuModule(ctx context.Context, srcDir, moduleID string, stageOnly bo
 		root = KsuModulesUpdateDir
 	}
 	target := filepath.Join(root, moduleID)
-	if err := SyncRestoreDir(ctx, srcDir, target, false); err != nil {
+	if err := MoveOrCopyPreserve(ctx, srcDir, target); err != nil {
 		return err
 	}
-	if _, _, err := RunOutput(ctx, 30*time.Second, true, "chown", "-Rh", "0:0", target); err != nil {
-		_, _, _ = RunOutput(ctx, 30*time.Second, true, "chown", "-R", "0:0", target)
-	}
-	_, _, _ = RunOutput(ctx, 30*time.Second, true, "chmod", "0755", target)
+	// Guard against legacy snapshots that had adb_data_file baked in from old restorecon
+	fixLegacyModuleSelinux(ctx, target)
 	// Ensure shell scripts and binaries under bin/ remain executable
-	fixExec := fmt.Sprintf(`find "%s" -type f \( -name "*.sh" -o -path "*/bin/*" -o -path "*/system/bin/*" -o -path "*/system/xbin/*" \) -exec chmod 0755 {} \; 2>/dev/null || true`, target)
+	fixExec := fmt.Sprintf(`find "%s" -type f \( -name "*.sh" -o -path "*/bin/*" -o -path "*/system/bin/*" -o -path "*/system/xbin/*" \) -exec chmod +x {} \; 2>/dev/null || true`, target)
 	_, _, _ = RunOutput(ctx, 30*time.Second, true, "sh", "-c", fixExec)
-	if _, _, err := RunOutput(ctx, 30*time.Second, true, "chcon", "-Rh", "u:object_r:system_file:s0", target); err != nil {
-		_, _, _ = RunOutput(ctx, 30*time.Second, true, "chcon", "-R", "u:object_r:system_file:s0", target)
-	}
 	// If the module overlays system APKs/overlays/framework, clear Android's parsed package cache
 	// so replaced packages (e.g. InstallerX Revived) are re-parsed cleanly on next boot.
 	if moduleTouchesPackages(target) {
@@ -249,7 +329,8 @@ func DiscoverModuleCompanionPaths(modID, modPath string) []string {
 	return existing
 }
 
-// RestoreModuleCompanionPaths restores each companion /data/adb/... directory or file from stageDir.
+// RestoreModuleCompanionPaths restores each companion /data/adb/... directory or file from stageDir
+// using MoveOrCopyPreserve so restic's exact per-file SELinux/xattr/mode metadata is preserved.
 func RestoreModuleCompanionPaths(ctx context.Context, stageDir string, paths []string) (restored []string, warnings []string) {
 	for _, p := range paths {
 		norm := NormalizeAdbCompanionPath(p)
@@ -261,43 +342,102 @@ func RestoreModuleCompanionPaths(ctx context.Context, stageDir string, paths []s
 		if err != nil {
 			continue
 		}
-		if info.IsDir() {
-			if err := SyncRestoreDir(ctx, src, norm, false); err != nil {
-				warnings = append(warnings, fmt.Sprintf("恢复伴随目录 %s 失败: %v", norm, err))
-				continue
-			}
-			if _, _, err := RunOutput(ctx, 30*time.Second, true, "chown", "-Rh", "0:0", norm); err != nil {
-				_, _, _ = RunOutput(ctx, 30*time.Second, true, "chown", "-R", "0:0", norm)
-			}
-			fixExec := fmt.Sprintf(`find "%s" -type f \( -name "*.sh" -o -path "*/bin/*" \) -exec chmod 0755 {} \; 2>/dev/null || true`, norm)
-			_, _, _ = RunOutput(ctx, 30*time.Second, true, "sh", "-c", fixExec)
-			ctxLabel := "u:object_r:adb_data_file:s0"
-			if norm == "/data/adb/lspd" {
-				ctxLabel = "u:object_r:system_file:s0"
-			}
-			if _, _, err := RunOutput(ctx, 30*time.Second, true, "chcon", "-Rh", ctxLabel, norm); err != nil {
-				_, _, _ = RunOutput(ctx, 30*time.Second, true, "chcon", "-R", ctxLabel, norm)
-			}
-			restored = append(restored, norm)
-		} else {
-			parent := filepath.Dir(norm)
-			if _, stderr, err := RunOutput(ctx, 10*time.Second, true, "mkdir", "-p", parent); err != nil {
-				warnings = append(warnings, fmt.Sprintf("创建目录 %s 失败: %v (%s)", parent, err, strings.TrimSpace(stderr)))
-				continue
-			}
-			if _, stderr, err := RunOutput(ctx, 15*time.Second, true, "cp", "-a", src, norm); err != nil {
-				warnings = append(warnings, fmt.Sprintf("恢复伴随文件 %s 失败: %v (%s)", norm, err, strings.TrimSpace(stderr)))
-				continue
-			}
-			_, _, _ = RunOutput(ctx, 5*time.Second, true, "chown", "0:0", norm)
-			if strings.HasSuffix(norm, ".sh") || strings.Contains(norm, ".d/") {
-				_, _, _ = RunOutput(ctx, 5*time.Second, true, "chmod", "0755", norm)
-			}
-			_, _, _ = RunOutput(ctx, 5*time.Second, true, "chcon", "u:object_r:adb_data_file:s0", norm)
-			restored = append(restored, norm)
+		if err := MoveOrCopyPreserve(ctx, src, norm); err != nil {
+			warnings = append(warnings, fmt.Sprintf("恢复伴随路径 %s 失败: %v", norm, err))
+			continue
 		}
+		if info.IsDir() {
+			fixExec := fmt.Sprintf(`find "%s" -type f \( -name "*.sh" -o -path "*/bin/*" \) -exec chmod +x {} \; 2>/dev/null || true`, norm)
+			_, _, _ = RunOutput(ctx, 30*time.Second, true, "sh", "-c", fixExec)
+		} else if strings.HasSuffix(norm, ".sh") || strings.Contains(norm, ".d/") {
+			_, _, _ = RunOutput(ctx, 5*time.Second, true, "chmod", "+x", norm)
+		}
+		restored = append(restored, norm)
 	}
 	return restored, warnings
+}
+
+// protectedLiveAdbTop are live root-manager / COBackup entries never overwritten during a full /data/adb restore.
+var protectedLiveAdbTop = map[string]bool{
+	"cobackup":       true,
+	"modules_update": true,
+	"ksud":           true,
+	"csud":           true,
+	"apd":            true,
+	"ksu":            true,
+	"csu":            true,
+	"magisk":         true,
+	"magisk.db":      true,
+	"ap":             true,
+	"metamodule":     true,
+}
+
+// PlanAdbEnvRestoreTargets returns the live /data/adb/... paths that will be overwritten by stageDir/data/adb.
+func PlanAdbEnvRestoreTargets(stageDir string) []string {
+	adbSrc := filepath.Join(stageDir, "data", "adb")
+	entries, err := os.ReadDir(adbSrc)
+	if err != nil {
+		return nil
+	}
+	var targets []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || protectedLiveAdbTop[name] {
+			continue
+		}
+		if name == "modules" && e.IsDir() {
+			mods, _ := os.ReadDir(filepath.Join(adbSrc, "modules"))
+			for _, m := range mods {
+				if strings.HasPrefix(m.Name(), ".") || m.Name() == "cobackup" {
+					continue
+				}
+				targets = append(targets, "/data/adb/modules/"+m.Name())
+			}
+			continue
+		}
+		targets = append(targets, "/data/adb/"+name)
+	}
+	sort.Strings(targets)
+	return targets
+}
+
+// RestoreAdbEnvTree overlays a staged /data/adb snapshot onto the live /data/adb tree without wiping
+// unrelated entries and without touching the running Root daemon or COBackup itself.
+func RestoreAdbEnvTree(ctx context.Context, stageDir string) (restored []string, warnings []string, err error) {
+	adbSrc := filepath.Join(stageDir, "data", "adb")
+	if !PathExistsInInitNS(ctx, adbSrc) {
+		return nil, nil, fmt.Errorf("快照中未找到 /data/adb 目录")
+	}
+	targets := PlanAdbEnvRestoreTargets(stageDir)
+	needPkgCacheClear := false
+	for _, dst := range targets {
+		src := filepath.Join(stageDir, filepath.FromSlash(strings.TrimPrefix(dst, "/")))
+		if err := MoveOrCopyPreserve(ctx, src, dst); err != nil {
+			warnings = append(warnings, fmt.Sprintf("恢复 %s 失败: %v", dst, err))
+			continue
+		}
+		if strings.HasPrefix(dst, "/data/adb/modules/") {
+			fixLegacyModuleSelinux(ctx, dst)
+			fixExec := fmt.Sprintf(`find "%s" -type f \( -name "*.sh" -o -path "*/bin/*" -o -path "*/system/bin/*" -o -path "*/system/xbin/*" \) -exec chmod +x {} \; 2>/dev/null || true`, dst)
+			_, _, _ = RunOutput(ctx, 30*time.Second, true, "sh", "-c", fixExec)
+			if moduleTouchesPackages(dst) {
+				needPkgCacheClear = true
+				if data, readErr := os.ReadFile(filepath.Join(dst, "post-fs-data.sh")); readErr == nil &&
+					strings.Contains(string(data), ".refresh-package-cache") {
+					_ = os.WriteFile(filepath.Join(dst, ".refresh-package-cache"), nil, 0o644)
+					_, _, _ = RunOutput(ctx, 5*time.Second, true, "chcon", "u:object_r:system_file:s0", filepath.Join(dst, ".refresh-package-cache"))
+				}
+			}
+		} else if strings.HasSuffix(dst, ".d") {
+			fixExec := fmt.Sprintf(`find "%s" -maxdepth 1 -type f -name "*.sh" -exec chmod +x {} \; 2>/dev/null || true`, dst)
+			_, _, _ = RunOutput(ctx, 10*time.Second, true, "sh", "-c", fixExec)
+		}
+		restored = append(restored, dst)
+	}
+	if needPkgCacheClear {
+		ClearPackageCache(ctx)
+	}
+	return restored, warnings, nil
 }
 
 func moduleTouchesPackages(modDir string) bool {

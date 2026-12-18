@@ -30,6 +30,8 @@ func main() {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	// Shield backupd (and spawned restic children) from Android LMK during large batches.
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-1000"), 0o644)
 	tzName := android.SyncSystemTimezone(context.Background())
 	log.Printf("COBackup daemon v%s starting (listen=%s, data=%s, tz=%s, local=%s)",
 		model.DaemonVersion, *listenAddr, *dataDir, tzName, time.Now().Format(time.RFC3339))

@@ -16,6 +16,8 @@ BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
 if [ "$1" = "--watchdog" ]; then
     echo "$$" > "$WDPIDFILE"
     echo "$BOOT_ID" > "$WDBOOTFILE"
+    # Shield watchdog + child backupd/restic from Android LMK during large background batches
+    echo -1000 > /proc/$$/oom_score_adj 2>/dev/null || true
     trap 'rm -f "$WDPIDFILE" "$WDBOOTFILE"' EXIT
     while true; do
         # Rotate log if > 5MB
@@ -91,6 +93,9 @@ is_watchdog_running() {
 if is_backupd_running || is_watchdog_running; then
     exit 0
 fi
+
+# Boot/cold-start sweep: reclaim leftover staging dirs from an uncatchable kill or power loss
+rm -rf "$DATADIR/staging"/* 2>/dev/null || true
 
 # Launch watchdog in a detached exec'd session so caller (adb/libsu/ksud) exits immediately
 SELF="$MODDIR/service.sh"

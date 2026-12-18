@@ -180,6 +180,12 @@ class DaemonClient(
     suspend fun startModuleRestore(req: ModuleRestoreRequest): Result<OpIdResponse> =
         sendJson("POST", "/api/v1/jobs/restore-modules", req)
 
+    suspend fun startAdbEnvBackup(req: AdbEnvBackupRequest): Result<OpIdResponse> =
+        sendJson("POST", "/api/v1/jobs/backup-adb", req)
+
+    suspend fun startAdbEnvRestore(req: AdbEnvRestoreRequest): Result<OpIdResponse> =
+        sendJson("POST", "/api/v1/jobs/restore-adb", req)
+
     suspend fun startFileBackup(req: FileBackupRequest): Result<OpIdResponse> =
         sendJson("POST", "/api/v1/jobs/backup-files", req)
 
