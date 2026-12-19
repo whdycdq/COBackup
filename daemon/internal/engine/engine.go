@@ -259,6 +259,10 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 	}
 	excludes = append(excludes, cfg.ExtraExcludes...)
 
+	// Clear any stale dead-PID locks once before starting the batch (live locks are never touched;
+	// restic --retry-lock 3m will cleanly wait for any active prune/delete/other-device lock).
+	_ = e.restic.Unlock(ctx, repo, sec, false)
+
 	total := len(req.Packages)
 	for i, pkg := range req.Packages {
 		if ctx.Err() != nil {

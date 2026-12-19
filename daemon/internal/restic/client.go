@@ -591,7 +591,7 @@ func (c *Client) backupOnce(
 	if len(opts.Paths) == 0 {
 		return BackupSummary{}, "", fmt.Errorf("no paths to backup")
 	}
-	args := []string{"backup", "--json"}
+	args := []string{"backup", "--json", "--retry-lock", "3m"}
 	if opts.Parent != "" {
 		args = append(args, "--parent", opts.Parent)
 	}
@@ -803,11 +803,11 @@ func (c *Client) runSimpleWithUnlockRetry(ctx context.Context, repo model.Repo, 
 }
 
 func (c *Client) Check(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
-	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic check", "check")
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic check", "check", "--retry-lock", "3m")
 }
 
 func (c *Client) Prune(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
-	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic prune", "prune")
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic prune", "prune", "--retry-lock", "3m")
 }
 
 // RestoreInclude restores only specific paths from snapshotID into targetDir (used to fetch
@@ -897,7 +897,7 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 	}
 	removedAny := false
 	if len(toDelete) > 0 {
-		args := append([]string{"forget"}, toDelete...)
+		args := append([]string{"forget", "--retry-lock", "3m"}, toDelete...)
 		if err := c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic forget", args...); err != nil {
 			return "", err
 		}
@@ -913,7 +913,7 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 }
 
 func (c *Client) DeleteSnapshot(ctx context.Context, repo model.Repo, sec model.RepoSecrets, snapshotID string, prune bool) error {
-	args := []string{"forget", snapshotID}
+	args := []string{"forget", "--retry-lock", "3m", snapshotID}
 	if prune {
 		args = append(args, "--prune")
 	}
