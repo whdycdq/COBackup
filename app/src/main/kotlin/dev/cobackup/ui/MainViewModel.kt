@@ -483,14 +483,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSnapshotsBatch(repoId: String, snapIds: List<String>) {
         if (snapIds.isEmpty()) return
         viewModelScope.launch {
-            var ok = 0
-            var fail = 0
-            for (sid in snapIds) {
-                if (client.deleteSnapshot(repoId, sid, prune = false).isSuccess) ok++ else fail++
-            }
-            notify("批量删除完成：成功 $ok${if (fail > 0) " / 失败 $fail" else ""}")
-            loadSnapshots(repoId)
-            loadRepoStats(repoId, silent = true)
+            client.deleteSnapshotsBatch(repoId, snapIds, prune = false)
+                .onSuccess { resp ->
+                    val deletedCount = if (resp.count > 0) resp.count else snapIds.size
+                    notify("已批量删除 $deletedCount 份快照")
+                    loadSnapshots(repoId)
+                    loadRepoStats(repoId, silent = true)
+                }
+                .onFailure { err ->
+                    notify("批量删除失败: ${err.message}")
+                    loadSnapshots(repoId)
+                }
         }
     }
 

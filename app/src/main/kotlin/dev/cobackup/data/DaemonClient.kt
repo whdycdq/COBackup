@@ -153,6 +153,17 @@ class DaemonClient(
     suspend fun deleteSnapshot(repoId: String, snapId: String, prune: Boolean = false): Result<Unit> =
         sendNoContent("DELETE", "/api/v1/repos/$repoId/snapshots/$snapId?prune=$prune")
 
+    suspend fun deleteSnapshotsBatch(
+        repoId: String,
+        snapIds: List<String>,
+        prune: Boolean = false,
+    ): Result<SnapshotBatchDeleteResponse> =
+        sendJson(
+            "POST",
+            "/api/v1/repos/$repoId/snapshots/delete-batch",
+            SnapshotBatchDeleteRequest(snapshotIds = snapIds, prune = prune),
+        )
+
     suspend fun listModules(): Result<List<KsuModuleInfo>> = get("/api/v1/modules")
 
     suspend fun browseStorage(path: String): Result<StorageBrowseResponse> {

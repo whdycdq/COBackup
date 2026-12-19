@@ -259,6 +259,18 @@ data class OpIdResponse(
 )
 
 @Serializable
+data class SnapshotBatchDeleteRequest(
+    val snapshotIds: List<String>,
+    val prune: Boolean = false,
+)
+
+@Serializable
+data class SnapshotBatchDeleteResponse(
+    val status: String = "",
+    val count: Int = 0,
+)
+
+@Serializable
 data class CurrentJobEnvelope(
     val job: JobState? = null,
 )

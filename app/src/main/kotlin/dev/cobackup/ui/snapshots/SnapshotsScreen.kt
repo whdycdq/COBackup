@@ -261,6 +261,31 @@ fun SnapshotsScreen(
         selectedByGroup.filterValues { validIds.contains(it.id) }
     }
 
+    // Map of base snapshot full ID -> dependent 4 KiB page-delta snapshots referencing it via dbbase:<id>
+    val protectedBaseDependents = remember(uiState.snapshots) {
+        val byId = HashMap<String, SnapshotInfo>(uiState.snapshots.size * 2)
+        for (s in uiState.snapshots) {
+            if (s.id.isNotBlank()) byId[s.id] = s
+            if (s.shortId.isNotBlank()) byId[s.shortId] = s
+        }
+        val map = LinkedHashMap<String, MutableList<SnapshotInfo>>()
+        for (s in uiState.snapshots) {
+            for (tag in s.tags) {
+                if (!tag.startsWith("dbbase:")) continue
+                val ref = tag.removePrefix("dbbase:").trim()
+                if (ref.isEmpty()) continue
+                val target = byId[ref]
+                    ?: uiState.snapshots.firstOrNull {
+                        it.id.startsWith(ref) || it.shortId.startsWith(ref) || ref.startsWith(it.shortId)
+                    }
+                    ?: continue
+                if (target.id == s.id) continue
+                map.getOrPut(target.id) { mutableListOf() }.add(s)
+            }
+        }
+        map.mapValues { it.value.toList() }
+    }
+
     val currentStats = uiState.repoStats[uiState.selectedRepoId]
     val loadingStats = uiState.loadingStatsRepoId == uiState.selectedRepoId
     val visibleSelectedCount = remember(groups, activeSelections) {
@@ -659,7 +684,9 @@ fun SnapshotsScreen(
                                                             CoStatusPill(text = "最新", tone = StatusTone.Emerald)
                                                         }
                                                         val isIncSnap = snap.isIncremental || (group.snapshots.size > 1 && idx < group.snapshots.lastIndex)
+                                                        val isProtectedBase = !protectedBaseDependents[snap.id].isNullOrEmpty()
                                                         when {
+                                                            isProtectedBase -> CoStatusPill(text = "基准·受保护", tone = StatusTone.Amber)
                                                             snap.tags.contains("dbdelta:1") -> CoStatusPill(text = "页级增量", tone = StatusTone.Blue)
                                                             isIncSnap -> CoStatusPill(text = "增量", tone = StatusTone.Neutral)
                                                             else -> CoStatusPill(text = "基础", tone = StatusTone.Blue)
@@ -913,8 +940,18 @@ fun SnapshotsScreen(
                 }
 
                 CoDivider(Modifier.padding(vertical = 4.dp))
+                val dependents = protectedBaseDependents[snap.id].orEmpty()
+                if (dependents.isNotEmpty()) {
+                    val depPreview = dependents.take(3).joinToString("、") { "#${it.shortId}" } +
+                        if (dependents.size > 3) " 等 ${dependents.size} 份" else ""
+                    Text(
+                        text = "受保护的数据库基准快照：正被 $depPreview 页级增量快照依赖，删除前需先移除这些增量快照。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFD97706),
+                    )
+                }
                 CoActionButton(
-                    text = "删除此快照",
+                    text = if (dependents.isNotEmpty()) "删除此快照（受基准保护）" else "删除此快照",
                     leadingIcon = Icons.Rounded.Delete,
                     onClick = {
                         pendingDeleteSnap = snap

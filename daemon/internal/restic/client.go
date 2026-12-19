@@ -912,12 +912,92 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 	return strings.Join(notes, "; "), nil
 }
 
+// findBlockedBaseDeletions checks whether deleting toDeleteIDs would orphan any remaining
+// 4 KiB page-delta snapshot (tagged with dbbase:<baseID>). Returns a map of
+// baseShortID -> dependent shortIDs that are NOT in toDeleteIDs.
+func findBlockedBaseDeletions(allSnaps []model.SnapshotInfo, toDeleteIDs []string) map[string][]string {
+	delSet := make(map[string]bool, len(toDeleteIDs)*2)
+	byID := make(map[string]model.SnapshotInfo, len(allSnaps))
+	for _, s := range allSnaps {
+		byID[s.ID] = s
+		if s.ShortID != "" {
+			byID[s.ShortID] = s
+		}
+	}
+	for _, rawID := range toDeleteIDs {
+		delSet[rawID] = true
+		if s, ok := byID[rawID]; ok {
+			delSet[s.ID] = true
+			if s.ShortID != "" {
+				delSet[s.ShortID] = true
+			}
+		}
+	}
+	blocked := make(map[string][]string)
+	for _, s := range allSnaps {
+		if delSet[s.ID] || (s.ShortID != "" && delSet[s.ShortID]) {
+			continue // this dependent snapshot is also being deleted
+		}
+		for _, t := range s.Tags {
+			if !strings.HasPrefix(t, "dbbase:") {
+				continue
+			}
+			baseRef := strings.TrimPrefix(t, "dbbase:")
+			if delSet[baseRef] {
+				baseKey := baseRef
+				if len(baseKey) > 8 {
+					baseKey = baseKey[:8]
+				}
+				depShort := s.ShortID
+				if depShort == "" && len(s.ID) >= 8 {
+					depShort = s.ID[:8]
+				}
+				blocked[baseKey] = append(blocked[baseKey], "#"+depShort)
+			}
+		}
+	}
+	return blocked
+}
+
+func formatBlockedBaseError(blocked map[string][]string) error {
+	var parts []string
+	for baseShort, deps := range blocked {
+		parts = append(parts, fmt.Sprintf("基准 #%s 正被 %d 份页级增量快照（%s）依赖", baseShort, len(deps), strings.Join(deps, ", ")))
+	}
+	return fmt.Errorf("禁止删除受保护的数据库基准快照：%s。请先删除依赖它的增量快照，或在多选中一并勾选删除", strings.Join(parts, "；"))
+}
+
 func (c *Client) DeleteSnapshot(ctx context.Context, repo model.Repo, sec model.RepoSecrets, snapshotID string, prune bool) error {
-	args := []string{"forget", "--retry-lock", "3m", snapshotID}
+	return c.DeleteSnapshotsBatch(ctx, repo, sec, []string{snapshotID}, prune)
+}
+
+func (c *Client) DeleteSnapshotsBatch(ctx context.Context, repo model.Repo, sec model.RepoSecrets, snapshotIDs []string, prune bool) error {
+	var cleanIDs []string
+	for _, id := range snapshotIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			cleanIDs = append(cleanIDs, id)
+		}
+	}
+	if len(cleanIDs) == 0 {
+		return nil
+	}
+	// Check whether any targeted snapshot is still referenced as a DB base by a retained delta snapshot.
+	if allSnaps, err := c.ListSnapshots(ctx, repo, sec, ""); err == nil && len(allSnaps) > 0 {
+		if blocked := findBlockedBaseDeletions(allSnaps, cleanIDs); len(blocked) > 0 {
+			return formatBlockedBaseError(blocked)
+		}
+	}
+	args := []string{"forget", "--retry-lock", "3m"}
 	if prune {
 		args = append(args, "--prune")
 	}
-	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic forget "+snapshotID, args...)
+	args = append(args, cleanIDs...)
+	label := "restic forget"
+	if len(cleanIDs) == 1 {
+		label = "restic forget " + cleanIDs[0]
+	}
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, label, args...)
 }
 
 func firstLine(s string) string {

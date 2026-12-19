@@ -96,6 +96,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/repos/{id}/unlock", s.handleUnlockRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{id}/snapshots", s.handleListSnapshots)
 	s.mux.HandleFunc("DELETE /api/v1/repos/{id}/snapshots/{snapId}", s.handleDeleteSnapshot)
+	s.mux.HandleFunc("POST /api/v1/repos/{id}/snapshots/delete-batch", s.handleDeleteSnapshotsBatch)
 	s.mux.HandleFunc("POST /api/v1/repos/{id}/forget", s.handleForgetRepo)
 
 	// KernelSU Modules & Storage Browser
@@ -432,10 +433,49 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.restic.DeleteSnapshot(r.Context(), repo, sec, snapID, prune); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		status := http.StatusBadGateway
+		if strings.Contains(err.Error(), "禁止删除受保护的数据库基准快照") {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleDeleteSnapshotsBatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		SnapshotIDs []string `json:"snapshotIds"`
+		Prune       bool     `json:"prune"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.SnapshotIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "snapshotIds is empty")
+		return
+	}
+	repo, err := s.store.GetRepo(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "repo not found")
+		return
+	}
+	sec, err := s.store.GetRepoSecrets(id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "repo credentials not found")
+		return
+	}
+	if err := s.restic.DeleteSnapshotsBatch(r.Context(), repo, sec, req.SnapshotIDs, req.Prune); err != nil {
+		status := http.StatusBadGateway
+		if strings.Contains(err.Error(), "禁止删除受保护的数据库基准快照") {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "deleted", "count": len(req.SnapshotIDs)})
 }
 
 func (s *Server) handleForgetRepo(w http.ResponseWriter, r *http.Request) {
