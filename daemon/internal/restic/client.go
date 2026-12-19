@@ -516,13 +516,22 @@ type ProgressUpdate struct {
 
 type BackupSummary struct {
 	SnapshotID          string
-	DataAdded           uint64
+	DataAdded           uint64 // raw (uncompressed) bytes added
+	DataAddedPacked     uint64 // actual compressed bytes written to repo
 	TotalBytesProcessed uint64
 	FilesNew            uint64
 	FilesChanged        uint64
 	FilesUnmodified     uint64
 	HadReadWarnings     bool
 	WarningMessage      string
+}
+
+// EffectiveDataAdded returns DataAddedPacked when reported by restic, falling back to DataAdded.
+func (b BackupSummary) EffectiveDataAdded() uint64 {
+	if b.DataAddedPacked > 0 {
+		return b.DataAddedPacked
+	}
+	return b.DataAdded
 }
 
 type resticJSONMsg struct {
@@ -538,6 +547,7 @@ type resticJSONMsg struct {
 	FilesRestored       uint64  `json:"files_restored"`
 	SnapshotID          string  `json:"snapshot_id"`
 	DataAdded           uint64  `json:"data_added"`
+	DataAddedPacked     uint64  `json:"data_added_packed"`
 	TotalBytesProcessed uint64  `json:"total_bytes_processed"`
 	FilesNew            uint64  `json:"files_new"`
 	FilesChanged        uint64  `json:"files_changed"`
@@ -623,6 +633,7 @@ func (c *Client) Backup(
 		case "summary":
 			summary.SnapshotID = msg.SnapshotID
 			summary.DataAdded = msg.DataAdded
+			summary.DataAddedPacked = msg.DataAddedPacked
 			summary.TotalBytesProcessed = msg.TotalBytesProcessed
 			summary.FilesNew = msg.FilesNew
 			summary.FilesChanged = msg.FilesChanged
@@ -739,6 +750,41 @@ func (c *Client) Prune(ctx context.Context, repo model.Repo, sec model.RepoSecre
 	return nil
 }
 
+// RestoreInclude restores only specific paths from snapshotID into targetDir (used to fetch
+// base SQLite files needed for 4 KiB page-delta reconstruction without pulling the entire snapshot).
+func (c *Client) RestoreInclude(
+	ctx context.Context,
+	repo model.Repo,
+	sec model.RepoSecrets,
+	snapshotID string,
+	targetDir string,
+	includePaths []string,
+) error {
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return err
+	}
+	args := []string{"restore", snapshotID, "--target", targetDir}
+	for _, p := range includePaths {
+		if p != "" {
+			if !strings.HasPrefix(p, "/") {
+				p = "/" + p
+			}
+			args = append(args, "--include", p)
+		}
+	}
+	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("restic restore include %s failed: %v (%s)", snapshotID, err, firstLine(stderr.String()))
+	}
+	return nil
+}
+
 func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecrets, keepLast int, prune bool) (string, error) {
 	if keepLast <= 0 {
 		return "", nil
@@ -747,24 +793,51 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 	if err != nil {
 		return "", fmt.Errorf("list snapshots for forget: %w", err)
 	}
-	pkgSet := make(map[string]int)
+	// Group app snapshots per package (ListSnapshots already returns newest-first).
+	byPkg := make(map[string][]model.SnapshotInfo)
 	for _, s := range snaps {
-		if s.PackageName != "" {
-			pkgSet[s.PackageName]++
+		if s.Kind == "app" && s.PackageName != "" {
+			byPkg[s.PackageName] = append(byPkg[s.PackageName], s)
 		}
 	}
+	// Collect all DB base snapshot IDs referenced by any retained snapshot so Forget NEVER
+	// deletes a base snapshot while a retained 4 KiB page-delta snapshot still depends on it.
+	protectedBases := make(map[string]bool)
+	for _, list := range byPkg {
+		limit := keepLast
+		if limit > len(list) {
+			limit = len(list)
+		}
+		for _, kept := range list[:limit] {
+			for _, t := range kept.Tags {
+				if strings.HasPrefix(t, "dbbase:") {
+					protectedBases[strings.TrimPrefix(t, "dbbase:")] = true
+				}
+			}
+		}
+	}
+
+	var toDelete []string
 	var notes []string
-	removedAny := false
-	for pkg, count := range pkgSet {
-		if count <= keepLast {
+	for pkg, list := range byPkg {
+		if len(list) <= keepLast {
 			continue
 		}
-		args := []string{
-			"forget",
-			"--tag", "cobackup,pkg:" + pkg,
-			"--group-by", "",
-			"--keep-last", strconv.Itoa(keepLast),
+		pkgDel := 0
+		for _, old := range list[keepLast:] {
+			if protectedBases[old.ID] || protectedBases[old.ShortID] {
+				continue
+			}
+			toDelete = append(toDelete, old.ID)
+			pkgDel++
 		}
+		if pkgDel > 0 {
+			notes = append(notes, fmt.Sprintf("%s: -%d", pkg, pkgDel))
+		}
+	}
+	removedAny := false
+	if len(toDelete) > 0 {
+		args := append([]string{"forget"}, toDelete...)
 		cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
 		if err != nil {
 			return "", err
@@ -775,10 +848,9 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 		runErr := cmd.Run()
 		cleanup()
 		if runErr != nil {
-			return "", fmt.Errorf("restic forget %s failed: %v (%s)", pkg, runErr, firstLine(stderr.String()))
+			return "", fmt.Errorf("restic forget failed: %v (%s)", runErr, firstLine(stderr.String()))
 		}
 		removedAny = true
-		notes = append(notes, fmt.Sprintf("%s: %d -> %d", pkg, count, keepLast))
 	}
 	if prune && removedAny {
 		if err := c.Prune(ctx, repo, sec); err != nil {

@@ -641,12 +641,15 @@ fun SnapshotsScreen(
                                                         if (idx == 0) {
                                                             CoStatusPill(text = "最新", tone = StatusTone.Emerald)
                                                         }
+                                                        if (snap.tags.contains("dbdelta:1")) {
+                                                            CoStatusPill(text = "页级增量", tone = StatusTone.Blue)
+                                                        }
                                                     }
                                                     val metaLine = buildList {
                                                         if (snap.versionName.isNotBlank()) add(snap.versionName)
                                                         if (snap.hasApk) add("含 APK")
                                                         if (snap.hasExternal) add("含外部数据")
-                                                        if (snap.summaryBytes > 0) add(formatBytes(snap.summaryBytes))
+                                                        if (snap.summaryBytes > 0) add("总计 ${formatBytes(snap.summaryBytes)}")
                                                     }.joinToString(" · ")
                                                     Text(
                                                         text = metaLine.ifBlank { "${snap.paths.size} 条路径" },

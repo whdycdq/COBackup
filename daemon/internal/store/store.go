@@ -31,6 +31,7 @@ func New(dataDir, credDir string) (*Store, error) {
 		filepath.Join(dataDir, "logs"),
 		filepath.Join(dataDir, "staging"),
 		filepath.Join(dataDir, "meta"),
+		filepath.Join(dataDir, "dbidx"),
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -50,8 +51,9 @@ func (s *Store) DataDir() string  { return s.dataDir }
 func (s *Store) CredDir() string  { return s.credDir }
 func (s *Store) CacheDir() string { return filepath.Join(s.dataDir, "cache") }
 func (s *Store) StageDir() string { return filepath.Join(s.dataDir, "staging") }
-func (s *Store) MetaDir() string  { return filepath.Join(s.dataDir, "meta") }
-func (s *Store) LogsDir() string  { return filepath.Join(s.dataDir, "logs") }
+func (s *Store) MetaDir() string    { return filepath.Join(s.dataDir, "meta") }
+func (s *Store) DBIndexDir() string { return filepath.Join(s.dataDir, "dbidx") }
+func (s *Store) LogsDir() string    { return filepath.Join(s.dataDir, "logs") }
 func (s *Store) TokenPath() string {
 	return filepath.Join(s.dataDir, "run", "token")
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"cobackup/daemon/internal/android"
+	"cobackup/daemon/internal/dbdelta"
 	"cobackup/daemon/internal/model"
 	"cobackup/daemon/internal/restic"
 	"cobackup/daemon/internal/store"
@@ -227,14 +228,23 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 		e.logEvent("info", fmt.Sprintf("检测到活跃 VPN (%s)，备份该应用时将跳过 force-stop", vpnPkg))
 	}
 
-	// Pre-index latest snapshot per package so restic performs fast per-app incremental backups
-	// even when app updates change /data/app/~~hash== paths.
+	// Pre-index latest snapshot & known Chinese label per package, plus all existing snapshot IDs
+	// (so 4 KiB SQLite page-delta only references base snapshots confirmed to exist in the repo).
 	latestSnapByPkg := make(map[string]string)
+	latestLabelByPkg := make(map[string]string)
+	repoSnapSet := make(map[string]bool)
 	if snaps, err := e.restic.ListSnapshots(ctx, repo, sec, ""); err == nil {
 		for _, s := range snaps {
+			repoSnapSet[s.ID] = true
+			if s.ShortID != "" {
+				repoSnapSet[s.ShortID] = true
+			}
 			if s.Kind == "app" && s.PackageName != "" {
 				if _, exists := latestSnapByPkg[s.PackageName]; !exists {
 					latestSnapByPkg[s.PackageName] = s.ID
+				}
+				if s.AppLabel != "" && latestLabelByPkg[s.PackageName] == "" {
+					latestLabelByPkg[s.PackageName] = s.AppLabel
 				}
 			}
 		}
@@ -245,7 +255,7 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 
 	excludes := []string{}
 	if excludeCache {
-		excludes = append(excludes, "**/cache/**", "**/code_cache/**", "**/no_backup/**")
+		excludes = append(excludes, smartCacheExcludes...)
 	}
 	excludes = append(excludes, cfg.ExtraExcludes...)
 
@@ -258,6 +268,8 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 		label := pkg
 		if req.AppLabels != nil && req.AppLabels[pkg] != "" {
 			label = req.AppLabels[pkg]
+		} else if known := latestLabelByPkg[pkg]; known != "" {
+			label = known
 		}
 
 		e.updateJob(func(j *model.JobState) {
@@ -321,6 +333,18 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 			}
 		}
 
+		// 2.5. Compute 4 KiB page-level differential deltas for large SQLite DBs (>= 32 MiB)
+		// to eliminate restic's 1 MiB chunk amplification on encrypted DBs (QQ nt_msg.db, WeChat EnMicroMsg.db).
+		appExcludes := append([]string(nil), excludes...)
+		deltaPlan := e.prepareAppDBDeltas(repo.ID, pkg, []string{userCE, userDE}, excludeCache, repoSnapSet)
+		if len(deltaPlan.Records) > 0 {
+			meta.DBDeltas = deltaPlan.Records
+			appExcludes = append(appExcludes, deltaPlan.ExcludeDBPaths...)
+			paths = append(paths, deltaPlan.TempDeltaFiles...)
+			e.logEvent("info", fmt.Sprintf("  %s: 已启用 4KiB 页级增量 (%d 个大库，共变化 %s / 原始 %s)",
+				label, len(deltaPlan.Records), formatBytes(uint64(deltaPlan.TotalDeltaBytes)), formatBytes(uint64(deltaPlan.TotalOrigBytes))))
+		}
+
 		// Write meta/<pkg>.json and include in snapshot
 		metaPath := filepath.Join(e.store.MetaDir(), pkg+".json")
 		if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
@@ -330,6 +354,7 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 		}
 
 		if len(paths) == 0 {
+			deltaPlan.CleanupTempFiles()
 			e.recordAppResult(model.AppJobResult{
 				PackageName: pkg,
 				AppLabel:    label,
@@ -348,6 +373,12 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 			"apk:" + boolBit(hasAPK),
 			"ext:" + boolBit(hasExt),
 		}
+		if len(deltaPlan.Records) > 0 {
+			tags = append(tags, "dbdelta:1")
+			for baseID := range deltaPlan.ReferencedBaseIDs {
+				tags = append(tags, "dbbase:"+baseID)
+			}
+		}
 		if meta.VersionName != "" {
 			tags = append(tags, "ver:"+sanitizeTag(meta.VersionName))
 		}
@@ -365,7 +396,7 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 		summary, err := e.restic.Backup(ctx, repo, sec, restic.BackupOptions{
 			Parent:   latestSnapByPkg[pkg],
 			Tags:     tags,
-			Excludes: excludes,
+			Excludes: appExcludes,
 			Paths:    paths,
 		}, func(up restic.ProgressUpdate) {
 			e.updateJob(func(j *model.JobState) {
@@ -377,6 +408,7 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 				j.ETASeconds = int64(up.SecondsRemaining)
 			})
 		})
+		deltaPlan.CleanupTempFiles()
 
 		if ctx.Err() != nil {
 			e.recordAppResult(model.AppJobResult{
@@ -401,8 +433,28 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 			continue
 		}
 
+		// Commit local 4 KiB page-hash indexes for newly baselined DBs and bump delta counters.
+		if summary.SnapshotID != "" {
+			repoSnapSet[summary.SnapshotID] = true
+			latestSnapByPkg[pkg] = summary.SnapshotID
+			for _, idxP := range deltaPlan.UsedIndexPaths {
+				_ = dbdelta.IncrementIndexDeltaCount(idxP)
+			}
+			for _, nb := range deltaPlan.PendingNewBases {
+				if _, berr := dbdelta.BuildIndex(nb.DBPath, summary.SnapshotID, nb.IdxPath, dbdelta.DefaultPageSize); berr != nil {
+					e.logEvent("warn", fmt.Sprintf("生成页级索引失败 %s: %v", filepath.Base(nb.DBPath), berr))
+				} else {
+					e.logEvent("info", fmt.Sprintf("  已为 %s 建立 4KiB 基准页索引（下次将启用页级增量）", filepath.Base(nb.DBPath)))
+				}
+			}
+		}
+
 		status := "ok"
-		msg := fmt.Sprintf("快照 %s（新增 %s）", shortID(summary.SnapshotID), formatBytes(summary.DataAdded))
+		addedBytes := summary.EffectiveDataAdded()
+		msg := fmt.Sprintf("快照 %s（实增 %s）", shortID(summary.SnapshotID), formatBytes(addedBytes))
+		if len(deltaPlan.Records) > 0 {
+			msg += fmt.Sprintf(" · DB页级增量 %d 库", len(deltaPlan.Records))
+		}
 		if summary.HadReadWarnings {
 			status = "warn"
 			msg = summary.WarningMessage
@@ -416,7 +468,7 @@ func (e *Engine) runBackup(ctx context.Context, opID string, repo model.Repo, se
 			AppLabel:    label,
 			Status:      status,
 			SnapshotID:  summary.SnapshotID,
-			DataAdded:   summary.DataAdded,
+			DataAdded:   addedBytes,
 			TotalBytes:  summary.TotalBytesProcessed,
 			DurationMs:  time.Since(appStart).Milliseconds(),
 			Message:     msg,
@@ -659,6 +711,24 @@ func (e *Engine) runRestore(ctx context.Context, opID string, repo model.Repo, s
 					Message:     "应用未安装或数据目录未就绪: " + err.Error(),
 				})
 				continue
+			}
+
+			// Step 2.9: Reconstruct any 4 KiB page-delta SQLite databases BEFORE touching live app data!
+			if hasMeta && len(meta.DBDeltas) > 0 {
+				e.logEvent("info", fmt.Sprintf("正在还原 %s 的 %d 个 4KiB 页级增量数据库并校验 SHA-256...", label, len(meta.DBDeltas)))
+				if err := e.reconstructDBDeltas(ctx, repo, sec, stageDir, meta.DBDeltas); err != nil {
+					_ = os.RemoveAll(stageDir)
+					e.logEvent("error", fmt.Sprintf("页级增量数据库还原失败 %s: %v", pkg, err))
+					e.recordAppResult(model.AppJobResult{
+						PackageName: pkg,
+						AppLabel:    label,
+						Status:      "failed",
+						SnapshotID:  item.SnapshotID,
+						DurationMs:  time.Since(appStart).Milliseconds(),
+						Message:     "数据库页级增量还原失败: " + err.Error(),
+					})
+					continue
+				}
 			}
 
 			// Quiesce target app before overwriting data

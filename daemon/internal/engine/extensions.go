@@ -172,16 +172,17 @@ func (e *Engine) runModuleBackup(ctx context.Context, opID string, repo model.Re
 		if len(companions) > 0 {
 			extraInfo = fmt.Sprintf("（含 %d 个伴随路径: %s）", len(companions), strings.Join(companions, ", "))
 		}
+		addedBytes := summary.EffectiveDataAdded()
 		e.logEvent("info", fmt.Sprintf("模块备份完成 %s (%s)%s", label, shortID(summary.SnapshotID), extraInfo))
 		e.recordAppResult(model.AppJobResult{
 			PackageName: modID,
 			AppLabel:    label,
 			Status:      "ok",
 			SnapshotID:  summary.SnapshotID,
-			DataAdded:   summary.DataAdded,
+			DataAdded:   addedBytes,
 			TotalBytes:  summary.TotalBytesProcessed,
 			DurationMs:  time.Since(start).Milliseconds(),
-			Message:     fmt.Sprintf("快照 %s（新增 %s）%s", shortID(summary.SnapshotID), formatBytes(summary.DataAdded), extraInfo),
+			Message:     fmt.Sprintf("快照 %s（实增 %s）%s", shortID(summary.SnapshotID), formatBytes(addedBytes), extraInfo),
 		})
 	}
 
@@ -445,7 +446,8 @@ func (e *Engine) runFileBackup(ctx context.Context, opID, label string, repo mod
 	}
 
 	status := "ok"
-	msg := fmt.Sprintf("快照 %s（新增 %s）", shortID(summary.SnapshotID), formatBytes(summary.DataAdded))
+	addedBytes := summary.EffectiveDataAdded()
+	msg := fmt.Sprintf("快照 %s（实增 %s）", shortID(summary.SnapshotID), formatBytes(addedBytes))
 	if summary.HadReadWarnings {
 		status = "warn"
 		msg = summary.WarningMessage
@@ -456,7 +458,7 @@ func (e *Engine) runFileBackup(ctx context.Context, opID, label string, repo mod
 		AppLabel:    label,
 		Status:      status,
 		SnapshotID:  summary.SnapshotID,
-		DataAdded:   summary.DataAdded,
+		DataAdded:   addedBytes,
 		TotalBytes:  summary.TotalBytesProcessed,
 		DurationMs:  time.Since(start).Milliseconds(),
 		Message:     msg,
@@ -738,6 +740,14 @@ func (e *Engine) runBatchRestore(ctx context.Context, opID string, repo model.Re
 				_ = os.RemoveAll(stageDir)
 				e.recordAppResult(model.AppJobResult{PackageName: pkg, AppLabel: label, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(appStart).Milliseconds(), Message: "数据目录未就绪: " + err.Error()})
 				continue
+			}
+			if hasMeta && len(meta.DBDeltas) > 0 {
+				e.logEvent("info", fmt.Sprintf("正在还原 %s 的 %d 个 4KiB 页级增量数据库并校验 SHA-256...", label, len(meta.DBDeltas)))
+				if err := e.reconstructDBDeltas(ctx, repo, sec, stageDir, meta.DBDeltas); err != nil {
+					_ = os.RemoveAll(stageDir)
+					e.recordAppResult(model.AppJobResult{PackageName: pkg, AppLabel: label, Status: "failed", SnapshotID: item.SnapshotID, DurationMs: time.Since(appStart).Milliseconds(), Message: "数据库页级增量还原失败: " + err.Error()})
+					continue
+				}
 			}
 			android.QuiesceApp(ctx, pkg, userID, vpnPkg)
 			srcUserID := userID
@@ -1054,14 +1064,15 @@ func (e *Engine) runAdbEnvBackup(ctx context.Context, opID, label string, repo m
 		e.finishJob("failed", err.Error())
 		return
 	}
-	msg := fmt.Sprintf("快照 %s（新增 %s）", shortID(summary.SnapshotID), formatBytes(summary.DataAdded))
+	addedBytes := summary.EffectiveDataAdded()
+	msg := fmt.Sprintf("快照 %s（实增 %s）", shortID(summary.SnapshotID), formatBytes(addedBytes))
 	e.logEvent("info", fmt.Sprintf("Root 环境 /data/adb 备份完成: %s", msg))
 	e.recordAppResult(model.AppJobResult{
 		PackageName: "/data/adb",
 		AppLabel:    label,
 		Status:      "ok",
 		SnapshotID:  summary.SnapshotID,
-		DataAdded:   summary.DataAdded,
+		DataAdded:   addedBytes,
 		TotalBytes:  summary.TotalBytesProcessed,
 		DurationMs:  time.Since(start).Milliseconds(),
 		Message:     msg,

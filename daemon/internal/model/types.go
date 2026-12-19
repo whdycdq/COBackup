@@ -188,6 +188,20 @@ type FileBackupTarget struct {
 }
 
 // AppMetadata is persisted inside each app snapshot at meta/<pkg>.json for faithful restore.
+// DBDeltaRecord describes a large SQLite database stored as a 4 KiB page-level differential delta
+// against a base snapshot (works identically for plaintext and SQLCipher/WCDB encrypted DBs).
+type DBDeltaRecord struct {
+	RelPath        string `json:"relPath"`
+	BaseSnapshotID string `json:"baseSnapshotId"`
+	DeltaFile      string `json:"deltaFile"`
+	PageSize       int    `json:"pageSize"`
+	FinalSize      int64  `json:"finalSize"`
+	FinalSHA256    string `json:"finalSha256"`
+	ChangedPages   uint64 `json:"changedPages"`
+	TotalPages     uint64 `json:"totalPages"`
+	DeltaBytes     int64  `json:"deltaBytes"`
+}
+
 type AppMetadata struct {
 	PackageName           string            `json:"packageName"`
 	AppLabel              string            `json:"appLabel,omitempty"`
@@ -207,6 +221,7 @@ type AppMetadata struct {
 	HasExternalData       bool              `json:"hasExternalData"`
 	HasExternalObb        bool              `json:"hasExternalObb"`
 	HasExternalMedia      bool              `json:"hasExternalMedia"`
+	DBDeltas              []DBDeltaRecord   `json:"dbDeltas,omitempty"`
 }
 
 // BackupRequest initiates a single or batch app backup job.
