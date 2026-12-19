@@ -405,11 +405,14 @@ func (c *Client) runStatsMode(ctx context.Context, repo model.Repo, sec model.Re
 type rawSnapshot struct {
 	ID       string    `json:"id"`
 	ShortID  string    `json:"short_id"`
+	Parent   string    `json:"parent,omitempty"`
 	Time     time.Time `json:"time"`
 	Hostname string    `json:"hostname"`
 	Paths    []string  `json:"paths"`
 	Tags     []string  `json:"tags"`
 	Summary  *struct {
+		DataAdded           uint64 `json:"data_added"`
+		DataAddedPacked     uint64 `json:"data_added_packed"`
 		TotalBytesProcessed uint64 `json:"total_bytes_processed"`
 		TotalFilesProcessed uint64 `json:"total_files_processed"`
 	} `json:"summary,omitempty"`
@@ -446,13 +449,15 @@ func (c *Client) ListSnapshots(ctx context.Context, repo model.Repo, sec model.R
 	out := make([]model.SnapshotInfo, 0, len(raw))
 	for _, s := range raw {
 		info := model.SnapshotInfo{
-			ID:       s.ID,
-			ShortID:  s.ShortID,
-			Time:     s.Time,
-			Kind:     "app",
-			Tags:     s.Tags,
-			Paths:    s.Paths,
-			Hostname: s.Hostname,
+			ID:            s.ID,
+			ShortID:       s.ShortID,
+			ParentID:      s.Parent,
+			IsIncremental: s.Parent != "",
+			Time:          s.Time,
+			Kind:          "app",
+			Tags:          s.Tags,
+			Paths:         s.Paths,
+			Hostname:      s.Hostname,
 		}
 		if info.ShortID == "" && len(info.ID) >= 8 {
 			info.ShortID = info.ID[:8]
@@ -460,6 +465,11 @@ func (c *Client) ListSnapshots(ctx context.Context, repo model.Repo, sec model.R
 		if s.Summary != nil {
 			info.SummaryBytes = s.Summary.TotalBytesProcessed
 			info.FilesCount = s.Summary.TotalFilesProcessed
+			if s.Summary.DataAddedPacked > 0 {
+				info.DataAddedBytes = s.Summary.DataAddedPacked
+			} else {
+				info.DataAddedBytes = s.Summary.DataAdded
+			}
 		}
 		for _, t := range s.Tags {
 			switch {
@@ -485,6 +495,8 @@ func (c *Client) ListSnapshots(ctx context.Context, repo model.Repo, sec model.R
 				info.HasAPK = true
 			case t == "ext:1":
 				info.HasExternal = true
+			case t == "dbdelta:1":
+				info.IsIncremental = true
 			}
 		}
 		out = append(out, info)

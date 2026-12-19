@@ -135,11 +135,14 @@ type SnapshotInfo struct {
 	UserID       int       `json:"userId"`
 	HasAPK       bool      `json:"hasApk"`
 	HasExternal  bool      `json:"hasExternal"`
-	Tags         []string  `json:"tags"`
-	Paths        []string  `json:"paths"`
-	SummaryBytes uint64    `json:"summaryBytes,omitempty"`
-	FilesCount   uint64    `json:"filesCount,omitempty"`
-	Hostname     string    `json:"hostname,omitempty"`
+	Tags           []string  `json:"tags"`
+	Paths          []string  `json:"paths"`
+	ParentID       string    `json:"parentId,omitempty"`
+	SummaryBytes   uint64    `json:"summaryBytes,omitempty"`
+	DataAddedBytes uint64    `json:"dataAddedBytes,omitempty"`
+	IsIncremental  bool      `json:"isIncremental,omitempty"`
+	FilesCount     uint64    `json:"filesCount,omitempty"`
+	Hostname       string    `json:"hostname,omitempty"`
 }
 
 // KsuModuleInfo describes an installed KernelSU / Magisk / APatch module.

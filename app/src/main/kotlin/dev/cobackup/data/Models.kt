@@ -117,7 +117,10 @@ data class SnapshotInfo(
     val hasExternal: Boolean = false,
     val tags: List<String> = emptyList(),
     val paths: List<String> = emptyList(),
+    val parentId: String = "",
     val summaryBytes: Long = 0,
+    val dataAddedBytes: Long = 0,
+    val isIncremental: Boolean = false,
     val filesCount: Long = 0,
     val hostname: String = "",
 )

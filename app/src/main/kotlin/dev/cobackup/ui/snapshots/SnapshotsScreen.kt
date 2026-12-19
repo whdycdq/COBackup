@@ -586,11 +586,28 @@ fun SnapshotsScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        val latestIsInc = latest.isIncremental || group.snapshots.size > 1
+                                        val latestSizeLabel = if (latestIsInc) {
+                                            "增量 +${formatBytes(latest.dataAddedBytes)}"
+                                        } else {
+                                            val b = if (latest.dataAddedBytes > 0L) latest.dataAddedBytes else latest.summaryBytes
+                                            if (b > 0L) "基础 ${formatBytes(b)}" else ""
+                                        }
                                         val snapHint = if (chosenSnap != null) {
                                             val tag = if (chosenSnap.id == latest.id) "已选最新" else "已选 #${chosenSnap.shortId}"
-                                            "$tag · ${formatShortTime(chosenSnap.time)}"
+                                            val chosenSize = if (chosenSnap.isIncremental || (group.snapshots.size > 1 && chosenSnap.id != group.snapshots.last().id)) {
+                                                "增量 +${formatBytes(chosenSnap.dataAddedBytes)}"
+                                            } else {
+                                                val b = if (chosenSnap.dataAddedBytes > 0L) chosenSnap.dataAddedBytes else chosenSnap.summaryBytes
+                                                if (b > 0L) "基础 ${formatBytes(b)}" else ""
+                                            }
+                                            listOf(tag, formatShortTime(chosenSnap.time), chosenSize).filter { it.isNotBlank() }.joinToString(" · ")
                                         } else {
-                                            "最新: ${formatShortTime(latest.time)}${if (latest.versionName.isNotBlank()) " · ${latest.versionName}" else ""}"
+                                            listOf(
+                                                "最新: ${formatShortTime(latest.time)}",
+                                                latest.versionName,
+                                                latestSizeLabel,
+                                            ).filter { it.isNotBlank() }.joinToString(" · ")
                                         }
                                         Text(
                                             text = snapHint,
@@ -641,15 +658,25 @@ fun SnapshotsScreen(
                                                         if (idx == 0) {
                                                             CoStatusPill(text = "最新", tone = StatusTone.Emerald)
                                                         }
-                                                        if (snap.tags.contains("dbdelta:1")) {
-                                                            CoStatusPill(text = "页级增量", tone = StatusTone.Blue)
+                                                        val isIncSnap = snap.isIncremental || (group.snapshots.size > 1 && idx < group.snapshots.lastIndex)
+                                                        when {
+                                                            snap.tags.contains("dbdelta:1") -> CoStatusPill(text = "页级增量", tone = StatusTone.Blue)
+                                                            isIncSnap -> CoStatusPill(text = "增量", tone = StatusTone.Neutral)
+                                                            else -> CoStatusPill(text = "基础", tone = StatusTone.Blue)
                                                         }
                                                     }
+                                                    val isIncSnap = snap.isIncremental || (group.snapshots.size > 1 && idx < group.snapshots.lastIndex)
+                                                    val sizeText = if (isIncSnap) {
+                                                        "增量 +${formatBytes(snap.dataAddedBytes)}"
+                                                    } else {
+                                                        val baseBytes = if (snap.dataAddedBytes > 0L) snap.dataAddedBytes else snap.summaryBytes
+                                                        if (baseBytes > 0L) "基础 ${formatBytes(baseBytes)}" else ""
+                                                    }
                                                     val metaLine = buildList {
+                                                        if (sizeText.isNotBlank()) add(sizeText)
                                                         if (snap.versionName.isNotBlank()) add(snap.versionName)
                                                         if (snap.hasApk) add("含 APK")
                                                         if (snap.hasExternal) add("含外部数据")
-                                                        if (snap.summaryBytes > 0) add("总计 ${formatBytes(snap.summaryBytes)}")
                                                     }.joinToString(" · ")
                                                     Text(
                                                         text = metaLine.ifBlank { "${snap.paths.size} 条路径" },
@@ -775,7 +802,23 @@ fun SnapshotsScreen(
                     style = MaterialTheme.typography.titleLarge,
                     color = scheme.onSurface,
                 )
-                Text("快照 #${snap.shortId} · ${formatShortTime(snap.time)}", style = MonoStyle, color = scheme.onSurfaceVariant)
+                val detailSize = buildString {
+                    if (snap.isIncremental) {
+                        append("增量 +${formatBytes(snap.dataAddedBytes)}")
+                        if (snap.summaryBytes > 0L) append("（还原总量 ${formatBytes(snap.summaryBytes)}）")
+                    } else {
+                        val b = if (snap.dataAddedBytes > 0L) snap.dataAddedBytes else snap.summaryBytes
+                        if (b > 0L) append("基础 ${formatBytes(b)}")
+                        if (snap.summaryBytes > 0L && snap.dataAddedBytes > 0L && snap.summaryBytes != snap.dataAddedBytes) {
+                            append("（还原总量 ${formatBytes(snap.summaryBytes)}）")
+                        }
+                    }
+                }
+                Text(
+                    text = listOf("快照 #${snap.shortId}", formatShortTime(snap.time), detailSize).filter { it.isNotBlank() }.joinToString(" · "),
+                    style = MonoStyle,
+                    color = scheme.onSurfaceVariant,
+                )
                 Spacer(Modifier.height(4.dp))
 
                 when (snap.kind) {
