@@ -93,6 +93,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/repos/{id}/init", s.handleInitRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{id}/stats", s.handleRepoStats)
 	s.mux.HandleFunc("POST /api/v1/repos/{id}/prune", s.handlePruneRepo)
+	s.mux.HandleFunc("POST /api/v1/repos/{id}/unlock", s.handleUnlockRepo)
 	s.mux.HandleFunc("GET /api/v1/repos/{id}/snapshots", s.handleListSnapshots)
 	s.mux.HandleFunc("DELETE /api/v1/repos/{id}/snapshots/{snapId}", s.handleDeleteSnapshot)
 	s.mux.HandleFunc("POST /api/v1/repos/{id}/forget", s.handleForgetRepo)
@@ -394,6 +395,26 @@ func (s *Server) handleListSnapshots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, snaps)
+}
+
+func (s *Server) handleUnlockRepo(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	removeAll := r.URL.Query().Get("all") == "true"
+	repo, err := s.store.GetRepo(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "repo not found")
+		return
+	}
+	sec, err := s.store.GetRepoSecrets(id)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "repo credentials not found")
+		return
+	}
+	if err := s.restic.Unlock(r.Context(), repo, sec, removeAll); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "unlocked"})
 }
 
 func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {

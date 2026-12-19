@@ -226,7 +226,7 @@ func (c *Client) TestRepo(ctx context.Context, repo model.Repo, sec model.RepoSe
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	cmd, cleanup, err := c.prepareCmd(cctx, repo, sec, "snapshots", "--json")
+	cmd, cleanup, err := c.prepareCmd(cctx, repo, sec, "snapshots", "--no-lock", "--json")
 	if err != nil {
 		return classifyTestError(err.Error(), time.Since(start).Milliseconds())
 	}
@@ -384,7 +384,7 @@ func (c *Client) Stats(ctx context.Context, repo model.Repo, sec model.RepoSecre
 }
 
 func (c *Client) runStatsMode(ctx context.Context, repo model.Repo, sec model.RepoSecrets, mode string) (resticStatsJSON, error) {
-	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "stats", "--mode", mode, "--json")
+	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "stats", "--no-lock", "--mode", mode, "--json")
 	if err != nil {
 		return resticStatsJSON{}, err
 	}
@@ -423,7 +423,7 @@ func (c *Client) ListSnapshots(ctx context.Context, repo model.Repo, sec model.R
 	if pkgFilter != "" {
 		tagArg = "cobackup,pkg:" + pkgFilter
 	}
-	args := []string{"snapshots", "--json", "--tag", tagArg}
+	args := []string{"snapshots", "--no-lock", "--json", "--tag", tagArg}
 	cmd, cleanup, err := c.prepareCmd(cctx, repo, sec, args...)
 	if err != nil {
 		return nil, err
@@ -561,8 +561,23 @@ func (c *Client) Backup(
 	opts BackupOptions,
 	onProgress func(ProgressUpdate),
 ) (BackupSummary, error) {
+	summary, stderrStr, err := c.backupOnce(ctx, repo, sec, opts, onProgress)
+	if err != nil && summary.SnapshotID == "" && isLockError(err, stderrStr) {
+		_ = c.Unlock(ctx, repo, sec, false)
+		summary, _, err = c.backupOnce(ctx, repo, sec, opts, onProgress)
+	}
+	return summary, err
+}
+
+func (c *Client) backupOnce(
+	ctx context.Context,
+	repo model.Repo,
+	sec model.RepoSecrets,
+	opts BackupOptions,
+	onProgress func(ProgressUpdate),
+) (BackupSummary, string, error) {
 	if len(opts.Paths) == 0 {
-		return BackupSummary{}, fmt.Errorf("no paths to backup")
+		return BackupSummary{}, "", fmt.Errorf("no paths to backup")
 	}
 	args := []string{"backup", "--json"}
 	if opts.Parent != "" {
@@ -583,19 +598,19 @@ func (c *Client) Backup(
 
 	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
 	if err != nil {
-		return BackupSummary{}, err
+		return BackupSummary{}, "", err
 	}
 	defer cleanup()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return BackupSummary{}, err
+		return BackupSummary{}, "", err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return BackupSummary{}, err
+		return BackupSummary{}, "", err
 	}
 
 	var summary BackupSummary
@@ -650,11 +665,11 @@ func (c *Client) Backup(
 			if summary.WarningMessage == "" {
 				summary.WarningMessage = "部分文件不可读（已跳过），快照已完整保存"
 			}
-			return summary, nil
+			return summary, stderr.String(), nil
 		}
-		return summary, fmt.Errorf("restic backup failed: %v (%s)", waitErr, firstLine(stderr.String()))
+		return summary, stderr.String(), fmt.Errorf("restic backup failed: %v (%s)", waitErr, firstLine(stderr.String()))
 	}
-	return summary, nil
+	return summary, stderr.String(), nil
 }
 
 func (c *Client) Restore(
@@ -668,7 +683,7 @@ func (c *Client) Restore(
 	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		return err
 	}
-	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "restore", snapshotID, "--target", targetDir, "--json")
+	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "restore", "--no-lock", snapshotID, "--target", targetDir, "--json")
 	if err != nil {
 		return err
 	}
@@ -722,8 +737,25 @@ func (c *Client) Restore(
 	return nil
 }
 
-func (c *Client) Check(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
-	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "check")
+func isLockError(err error, stderr string) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 11 {
+		return true
+	}
+	low := strings.ToLower(stderr + " " + err.Error())
+	return strings.Contains(low, "already locked") || strings.Contains(low, "unable to create lock")
+}
+
+// Unlock removes stale restic repository locks (or all locks if removeAll is true).
+func (c *Client) Unlock(ctx context.Context, repo model.Repo, sec model.RepoSecrets, removeAll bool) error {
+	args := []string{"unlock"}
+	if removeAll {
+		args = append(args, "--remove-all")
+	}
+	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
 	if err != nil {
 		return err
 	}
@@ -731,23 +763,39 @@ func (c *Client) Check(ctx context.Context, repo model.Repo, sec model.RepoSecre
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restic check failed: %v (%s)", err, firstLine(stderr.String()))
+		return fmt.Errorf("restic unlock failed: %v (%s)", err, firstLine(stderr.String()))
 	}
 	return nil
 }
 
-func (c *Client) Prune(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
-	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, "prune")
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restic prune failed: %v (%s)", err, firstLine(stderr.String()))
+func (c *Client) runSimpleWithUnlockRetry(ctx context.Context, repo model.Repo, sec model.RepoSecrets, opLabel string, args ...string) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
+		if err != nil {
+			return err
+		}
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cleanup()
+		if runErr == nil {
+			return nil
+		}
+		if attempt == 0 && isLockError(runErr, stderr.String()) {
+			_ = c.Unlock(ctx, repo, sec, false)
+			continue
+		}
+		return fmt.Errorf("%s failed: %v (%s)", opLabel, runErr, firstLine(stderr.String()))
 	}
 	return nil
+}
+
+func (c *Client) Check(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic check", "check")
+}
+
+func (c *Client) Prune(ctx context.Context, repo model.Repo, sec model.RepoSecrets) error {
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic prune", "prune")
 }
 
 // RestoreInclude restores only specific paths from snapshotID into targetDir (used to fetch
@@ -763,7 +811,7 @@ func (c *Client) RestoreInclude(
 	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		return err
 	}
-	args := []string{"restore", snapshotID, "--target", targetDir}
+	args := []string{"restore", "--no-lock", snapshotID, "--target", targetDir}
 	for _, p := range includePaths {
 		if p != "" {
 			if !strings.HasPrefix(p, "/") {
@@ -838,17 +886,8 @@ func (c *Client) Forget(ctx context.Context, repo model.Repo, sec model.RepoSecr
 	removedAny := false
 	if len(toDelete) > 0 {
 		args := append([]string{"forget"}, toDelete...)
-		cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
-		if err != nil {
+		if err := c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic forget", args...); err != nil {
 			return "", err
-		}
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		runErr := cmd.Run()
-		cleanup()
-		if runErr != nil {
-			return "", fmt.Errorf("restic forget failed: %v (%s)", runErr, firstLine(stderr.String()))
 		}
 		removedAny = true
 	}
@@ -866,17 +905,7 @@ func (c *Client) DeleteSnapshot(ctx context.Context, repo model.Repo, sec model.
 	if prune {
 		args = append(args, "--prune")
 	}
-	cmd, cleanup, err := c.prepareCmd(ctx, repo, sec, args...)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("restic forget %s failed: %v (%s)", snapshotID, err, firstLine(stderr.String()))
-	}
-	return nil
+	return c.runSimpleWithUnlockRetry(ctx, repo, sec, "restic forget "+snapshotID, args...)
 }
 
 func firstLine(s string) string {
